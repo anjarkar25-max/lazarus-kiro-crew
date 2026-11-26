@@ -1,0 +1,5 @@
+node_modules/
+ui/node_modules/
+*.log
+.DS_Store
+# ui/dist/ is intentionally NOT ignored: Kiro Crew loads the committed ESM bundle (ui/dist/index.mjs).

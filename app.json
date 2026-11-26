@@ -1,0 +1,92 @@
+{
+  "name": "lazarus-crew",
+  "version": "1.0.0",
+  "displayName": "Lazarus Resurrection Crew",
+  "description": "Autonomous resurrection of legacy ES5 / CommonJS code inside Kiro Crew: three agents modernize it to ES2022 and strict TypeScript, prove exact Object.is parity by differential fuzzing, attack the proof with AST mutation audits, and gate every export on tsc --strict.",
+  "author": "Ashlesha Anjarkar",
+  "license": "MIT",
+  "minKiroCrewVersion": "0.13.0",
+  "repo": "lazarus-kiro-crew",
+  "tags": ["legacy", "commonjs", "typescript", "modernization", "fuzzing", "mutation-testing", "lazarus"],
+  "highlights": [
+    "Archaeologist, Necromancer and Exorcist agents for legacy CommonJS / ES5",
+    "Exact Object.is parity: -0, NaN and 32-bit | 0 overflow are real differences",
+    "Prove the Proof: AST mutation audits measure the fuzzer's kill strength",
+    "Every export gated on tsc --strict: 0 errors",
+    "Nightly legacy audit cron, shipped paused until you configure it"
+  ],
+  "agents": ["agents/lazarus-archaeologist.json", "agents/lazarus-necromancer.json", "agents/lazarus-exorcist.json"],
+  "skills": ["skills/resurrect-repo", "skills/prove-parity-and-mutants"],
+  "crons": [
+    {
+      "name": "nightly-legacy-audit",
+      "cron_expr": "0 3 * * 1-5",
+      "agent": "lazarus-archaeologist",
+      "enabled": false,
+      "message": "Run the nightly Lazarus legacy audit. Read the lazarus-crew app config (targetLegacyDir, lazarusStudioUrl). Scan every .js and .cjs file under targetLegacyDir (skip node_modules): list the files that still use var, x | 0 truncation, constructor + prototype pairs, arguments, loose == or require()/module.exports, and map the relative require('./...') graph. Flag files that require packages or Node built-ins, because they cannot run in the Lazarus sandbox. Do not modify any file and do not run legacy code on this machine. Post a short report: counts per pattern, the riskiest files first, and the next files to hand to lazarus-necromancer."
+    }
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "id": "lazarus-resurrect",
+        "title": "Lazarus: Resurrect legacy CommonJS",
+        "subtitle": "Modernize a file or snippet with exact Object.is parity",
+        "icon": "Zap",
+        "keywords": ["lazarus", "resurrect", "legacy", "commonjs", "es5", "modernize"],
+        "prompt": "Use the resurrect-repo skill. Resurrect this legacy ES5 / CommonJS code (a file path or a pasted snippet): {argument}. Scan it first, then modernize it to ES2022 / strict TypeScript and prove exact Object.is parity with Lazarus. Report fuzz runs, attempts, rules kept or rolled back, the tsc --strict result and any counterexample exactly as Lazarus printed it.",
+        "argument": {
+          "kind": "text",
+          "placeholder": "./src/legacy/money.cjs or a pasted snippet",
+          "hint": "A path inside the project, or legacy JavaScript to resurrect"
+        }
+      },
+      {
+        "id": "lazarus-parity-audit",
+        "title": "Lazarus: Mutation + tsc --strict parity audit",
+        "subtitle": "Prove the Proof on a resurrected module",
+        "icon": "ShieldCheck",
+        "keywords": ["lazarus", "mutation", "parity", "audit", "tsc", "exorcist"],
+        "prompt": "Use the prove-parity-and-mutants skill. Audit {argument}: confirm exact Object.is parity against the legacy original, run the Lazarus mutation audit and report killed/total with every survivor explained, and report the tsc --strict error count. Do not approve a PR export unless parity is proven and tsc --strict reports 0 errors.",
+        "argument": {
+          "kind": "text",
+          "placeholder": "./resurrected-out or a resurrected module path",
+          "hint": "The resurrected output to audit"
+        }
+      }
+    ]
+  },
+  "ui": {
+    "entry": "dist/index.mjs",
+    "pages": [{ "route": "/apps/lazarus-crew", "label": "Lazarus Crew", "icon": "Zap" }],
+    "sidebar": { "section": "Apps", "order": 10 }
+  },
+  "setup": {
+    "configSchema": {
+      "type": "object",
+      "properties": {
+        "lazarusStudioUrl": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^https://",
+          "default": "https://lazarus-yf0a.onrender.com",
+          "description": "Lazarus Studio used for live verification (POST /api/scan, /api/resurrect, /api/mutation-audit)."
+        },
+        "targetLegacyDir": {
+          "type": "string",
+          "default": "./src",
+          "description": "Folder with the legacy .js / .cjs files the nightly audit scans."
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "permissions": {
+    "api": ["/api/status", "/api/crons", "/api/apps/lazarus-crew/config"],
+    "events": ["notification", "slots"],
+    "mcpTools": ["cron_list", "cron_add"],
+    "storage": true,
+    "cron": true,
+    "network": true
+  }
+}

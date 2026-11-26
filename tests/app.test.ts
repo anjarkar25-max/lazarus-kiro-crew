@@ -1,0 +1,511 @@
+import { spawnSync } from "node:child_process";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { fileURLToPath } from "node:url";
+import { parse } from "acorn";
+import { describe, expect, it } from "vitest";
+import { parse as parseYaml } from "yaml";
+import {
+  DEFAULT_STUDIO_URL,
+  MAX_LINK_CHARS,
+  StudioError,
+  checkStudio,
+  normalizeStudioUrl,
+  readResurrectStream,
+  studioLabLink,
+  verifySpecimen,
+  type FetchLike,
+} from "../ui/src/lazarus-client.js";
+import { SPECIMENS } from "../ui/src/specimens.js";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const readText = (rel: string): string => fs.readFileSync(path.join(root, rel), "utf8");
+const readJson = (rel: string): Record<string, unknown> => JSON.parse(readText(rel)) as Record<string, unknown>;
+const app = readJson("app.json");
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+const rec = (v: unknown): Record<string, unknown> => (isRecord(v) ? v : {});
+const arr = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
+
+/** The documented install-time rule: relative, no "..", and inside the app root after canonical resolve. */
+function insideAppRoot(p: unknown): boolean {
+  if (typeof p !== "string" || p === "") return false;
+  if (path.isAbsolute(p) || /^[A-Za-z]:/.test(p) || p.startsWith("\\") || p.startsWith("/")) return false;
+  if (p.split(/[\\/]/).includes("..")) return false;
+  const resolved = path.resolve(root, p);
+  return resolved.startsWith(root + path.sep);
+}
+
+/** Every string in a JSON value, with its JSON path. */
+function strings(value: unknown, at = "$"): Array<[string, string]> {
+  if (typeof value === "string") return [[at, value]];
+  if (Array.isArray(value)) return value.flatMap((v, i) => strings(v, `${at}[${i}]`));
+  if (isRecord(value)) return Object.entries(value).flatMap(([k, v]) => strings(v, `${at}.${k}`));
+  return [];
+}
+
+describe("app.json: Kiro Crew install-time validation", () => {
+  it("has the required fields as non-empty strings, with a kebab-case name and a semver version", () => {
+    for (const field of ["name", "version", "displayName", "description"]) {
+      expect(typeof app[field], field).toBe("string");
+      expect(String(app[field]).trim(), field).not.toBe("");
+    }
+    expect(app["name"]).toBe("lazarus-crew");
+    expect(String(app["name"])).toMatch(/^[a-z0-9]+(?:-[a-z0-9]+)*$/);
+    expect(app["version"]).toBe("1.0.0");
+    expect(String(app["version"])).toMatch(/^\d+\.\d+\.\d+$/);
+    expect(app["displayName"]).toBe("Lazarus Resurrection Crew");
+    for (const phrase of ["ES5", "CommonJS", "Kiro Crew", "Object.is", "mutation audits", "tsc --strict"]) expect(String(app["description"])).toContain(phrase);
+  });
+
+  it("has the recommended identity fields", () => {
+    expect(app["author"]).toBe("Ashlesha Anjarkar");
+    expect(app["license"]).toBe("MIT");
+    expect(String(app["minKiroCrewVersion"])).toMatch(/^\d+\.\d+\.\d+$/);
+    expect(app["tags"]).toEqual(["legacy", "commonjs", "typescript", "modernization", "fuzzing", "mutation-testing", "lazarus"]);
+  });
+
+  it("lists the three agents and two skills, every path relative, inside the app root and present on disk", () => {
+    expect(app["agents"]).toEqual(["agents/lazarus-archaeologist.json", "agents/lazarus-necromancer.json", "agents/lazarus-exorcist.json"]);
+    expect(app["skills"]).toEqual(["skills/resurrect-repo", "skills/prove-parity-and-mutants"]);
+    const ui = rec(app["ui"]);
+    const paths = [...arr(app["agents"]), ...arr(app["skills"]), ...arr(app["sops"]), ui["entry"], ...arr(ui["pages"]).map((p) => rec(p)["entryPoint"]).filter((p) => p !== undefined)];
+    for (const p of paths) expect(insideAppRoot(p), String(p)).toBe(true);
+    for (const p of [...arr(app["agents"]), ...arr(app["skills"])]) expect(fs.existsSync(path.join(root, String(p))), String(p)).toBe(true);
+    // ui.entry is resolved against the app's ui/ folder, where the bundle is built.
+    expect(fs.existsSync(path.join(root, "ui", String(ui["entry"])))).toBe(true);
+  });
+
+  it("contains no absolute paths or .. traversal anywhere", () => {
+    for (const [at, s] of strings(app)) {
+      if (/^https?:\/\//.test(s)) continue;
+      expect(/(^|[\s"'(])(\/(etc|usr|home|Users|tmp|var)\/|[A-Za-z]:\\)/.test(s), `${at}: ${s}`).toBe(false);
+      expect(/(^|[\\/])\.\.([\\/]|$)/.test(s), `${at}: ${s}`).toBe(false);
+    }
+    expect(insideAppRoot("../lazarus/app.json")).toBe(false);
+    expect(insideAppRoot("/etc/passwd")).toBe(false);
+    expect(insideAppRoot("C:\\Windows\\win.ini")).toBe(false);
+    expect(insideAppRoot("agents/../../x.json")).toBe(false);
+    expect(insideAppRoot("")).toBe(false);
+  });
+
+  it("registers the nightly audit cron paused, with a valid schedule and a JSON boolean enabled", () => {
+    const crons = arr(app["crons"]).map(rec);
+    expect(crons).toHaveLength(1);
+    const job = crons[0] ?? {};
+    expect(job["name"]).toBe("nightly-legacy-audit");
+    expect(job["cron_expr"]).toBe("0 3 * * 1-5");
+    expect(job["every"]).toBeUndefined();
+    expect(job["agent"]).toBe("lazarus-archaeologist");
+    expect(job["enabled"]).toBe(false);
+    expect(typeof job["enabled"]).toBe("boolean");
+    expect(String(job["message"])).toContain("targetLegacyDir");
+    expect(String(job["message"])).toContain("Do not modify any file");
+    // Five fields: minute hour day-of-month month day-of-week.
+    expect(String(job["cron_expr"]).split(" ")).toHaveLength(5);
+    // Every cron names an agent the app ships.
+    const agentNames = arr(app["agents"]).map((p) => path.basename(String(p), ".json"));
+    for (const c of crons) expect(c["every"] !== undefined || c["cron_expr"] !== undefined).toBe(true);
+    for (const c of crons) if (c["agent"] !== undefined) expect(agentNames).toContain(c["agent"]);
+  });
+
+  it("contributes two Cmd+K commands with id, title and an interpolated prompt", () => {
+    const commands = arr(rec(app["contributes"])["commands"]).map(rec);
+    expect(commands.map((c) => c["id"])).toEqual(["lazarus-resurrect", "lazarus-parity-audit"]);
+    for (const c of commands) {
+      for (const f of ["id", "title", "prompt"]) expect(String(c[f]).trim(), f).not.toBe("");
+      expect(String(c["prompt"])).toContain("{argument}");
+      expect(rec(c["argument"])["kind"]).toBe("text");
+      expect(rec(c["argument"])["hosts"]).toBeUndefined();
+    }
+    expect(String(commands[0]?.["prompt"])).toContain("resurrect-repo");
+    expect(String(commands[1]?.["prompt"])).toContain("tsc --strict");
+    expect(String(commands[1]?.["prompt"])).toContain("mutation audit");
+  });
+
+  it("declares the UI page, sidebar and config schema", () => {
+    expect(app["ui"]).toEqual({
+      entry: "dist/index.mjs",
+      pages: [{ route: "/apps/lazarus-crew", label: "Lazarus Crew", icon: "Zap" }],
+      sidebar: { section: "Apps", order: 10 },
+    });
+    const schema = rec(rec(app["setup"])["configSchema"]);
+    expect(schema["type"]).toBe("object");
+    const props = rec(schema["properties"]);
+    expect(rec(props["lazarusStudioUrl"])["default"]).toBe("https://lazarus-yf0a.onrender.com");
+    expect(rec(props["lazarusStudioUrl"])["pattern"]).toBe("^https://");
+    expect(rec(props["targetLegacyDir"])["default"]).toBe("./src");
+    expect(DEFAULT_STUDIO_URL).toBe(rec(props["lazarusStudioUrl"])["default"]);
+  });
+
+  it("asks for minimal, exact permissions, and the UI calls only the allowlisted Gateway paths", () => {
+    expect(app["permissions"]).toEqual({
+      api: ["/api/status", "/api/crons", "/api/apps/lazarus-crew/config"],
+      events: ["notification", "slots"],
+      mcpTools: ["cron_list", "cron_add"],
+      storage: true,
+      cron: true,
+      network: true,
+    });
+    const src = readText("ui/src/App.tsx");
+    const called = [...src.matchAll(/\b(?:api|client|apiRef\.current)\.(get|post|put|patch|del)\(\s*("[^"]*"|`[^`]*`|[A-Z_]+)/g)].map((m) => m[2] ?? "");
+    // status, crons and config are read; config is written.
+    expect(called.sort()).toEqual(['"/api/crons"', '"/api/status"', "CONFIG_PATH", "CONFIG_PATH"]);
+    const resolved = called.map((c) => (c === "CONFIG_PATH" ? "/api/apps/lazarus-crew/config" : c.replace(/^["`]|["`]$/g, "").replace("${APP}", "lazarus-crew")));
+    expect(resolved.length).toBeGreaterThan(0);
+    const allowed = arr(rec(app["permissions"])["api"]).map(String);
+    for (const p of resolved) expect(allowed.some((a) => p === a || p.startsWith(a + "/")), p).toBe(true);
+    for (const e of [...src.matchAll(/useAppEvents\("([^"]+)"/g)].map((m) => m[1] ?? "")) expect(arr(rec(app["permissions"])["events"])).toContain(e);
+  });
+});
+
+describe("agents/*.json", () => {
+  const files = fs.readdirSync(path.join(root, "agents")).filter((f) => f.endsWith(".json")).sort();
+
+  it("ships exactly the three manifest agents", () => {
+    expect(files).toEqual(["lazarus-archaeologist.json", "lazarus-exorcist.json", "lazarus-necromancer.json"]);
+  });
+
+  it.each(files)("%s parses and uses model auto with @kirocrew-core", (file) => {
+    const a = readJson(`agents/${file}`);
+    expect(a["name"]).toBe(file.replace(/\.json$/, ""));
+    expect(a["model"]).toBe("auto");
+    expect(a["tools"]).toEqual(["@kirocrew-core"]);
+    expect(String(a["description"]).length).toBeGreaterThan(40);
+    expect(String(a["prompt"]).length).toBeGreaterThan(200);
+  });
+
+  it("gives each agent its documented responsibility and the honesty rules", () => {
+    const prompt = (n: string): string => String(readJson(`agents/${n}.json`)["prompt"]);
+    expect(prompt("lazarus-archaeologist")).toContain("require('./...')");
+    expect(prompt("lazarus-archaeologist")).toContain("x | 0");
+    expect(prompt("lazarus-archaeologist")).toContain("prototype");
+    expect(prompt("lazarus-archaeologist")).toContain("lazarus-necromancer");
+    expect(prompt("lazarus-archaeologist")).toContain("Never execute legacy code on this machine");
+    expect(prompt("lazarus-necromancer")).toContain("tsc --strict: 0 errors");
+    expect(prompt("lazarus-necromancer")).toContain("roll the blamed rule back");
+    expect(prompt("lazarus-exorcist")).toContain("Object.is");
+    expect(prompt("lazarus-exorcist")).toContain("-0");
+    expect(prompt("lazarus-exorcist")).toContain("NaN");
+    expect(prompt("lazarus-exorcist")).toContain("2^32");
+    expect(prompt("lazarus-exorcist")).toContain("mutation audit");
+    expect(prompt("lazarus-exorcist")).toContain("Approve a PR export only when");
+  });
+});
+
+describe("skills/*/SKILL.md", () => {
+  const expected: Record<string, string[]> = {
+    "resurrect-repo": ["resurrect", "legacy", "commonjs", "es5", "modernize"],
+    "prove-parity-and-mutants": ["parity", "mutation", "exorcist", "fuzz", "tsc"],
+  };
+  const dirs = fs.readdirSync(path.join(root, "skills"), { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name).sort();
+
+  it("ships exactly the two manifest skills", () => {
+    expect(dirs).toEqual(Object.keys(expected).sort());
+  });
+
+  it.each(Object.keys(expected))("%s has valid YAML frontmatter: name, description, triggers, always", (dir) => {
+    const text = readText(`skills/${dir}/SKILL.md`);
+    const m = /^---\r?\n([\s\S]*?)\r?\n---\r?\n/.exec(text);
+    expect(m, "frontmatter block").not.toBeNull();
+    const fm = rec(parseYaml(m?.[1] ?? ""));
+    expect(Object.keys(fm).sort()).toEqual(["always", "description", "name", "triggers"]);
+    expect(fm["name"]).toBe(dir);
+    expect(typeof fm["description"]).toBe("string");
+    expect(String(fm["description"]).length).toBeGreaterThan(40);
+    expect(fm["triggers"]).toEqual(expected[dir]);
+    expect(fm["always"]).toBe(false);
+    expect(text.slice(m?.[0].length ?? 0).trim().length).toBeGreaterThan(500);
+  });
+
+  it("documents the real Lazarus workflow and invariants", () => {
+    const repo = readText("skills/resurrect-repo/SKILL.md");
+    for (const s of ["npm run resurrect --", "--entry <file>", "POST /api/resurrect", "POST /api/resurrect-graph", "tsc --strict: 0 errors", "POST /api/export-bundle"]) expect(repo).toContain(s);
+    const proof = readText("skills/prove-parity-and-mutants/SKILL.md");
+    for (const s of ["`-0`", "`NaN`", "32-bit `| 0` overflow", "POST <studio>/api/mutation-audit", "baselineVerified", "truncation-sabotage", "equality-flip"]) expect(proof).toContain(s);
+    // The invariants it states hold in this engine.
+    expect(Object.is((-0.5) | 0, 0)).toBe(true);
+    expect(Object.is(Math.trunc(-0.5), -0)).toBe(true);
+    expect(Object.is(Math.trunc(-0.5) || 0, 0)).toBe(true);
+    expect(Number.NaN | 0).toBe(0);
+    expect(2 ** 31 | 0).toBe(-2147483648);
+    expect(Infinity | 0).toBe(0);
+  });
+});
+
+describe("ui/dist/index.mjs (committed ESM bundle)", () => {
+  const bundlePath = path.join(root, "ui", "dist", "index.mjs");
+  const EXTERNAL = new Set(["react", "react-dom", "react/jsx-runtime", "lucide-react", "@kirocrew/app-sdk", "@kirocrew/app-sdk/ui"]);
+
+  it("exists, is non-empty and parses as an ES module", () => {
+    expect(fs.existsSync(bundlePath)).toBe(true);
+    const code = fs.readFileSync(bundlePath, "utf8");
+    expect(code.length).toBeGreaterThan(1000);
+    expect(() => parse(code, { ecmaVersion: "latest", sourceType: "module" })).not.toThrow();
+  });
+
+  it("imports React and the SDK from the host and bundles neither", () => {
+    const code = fs.readFileSync(bundlePath, "utf8");
+    const ast = parse(code, { ecmaVersion: "latest", sourceType: "module" });
+    const imports = ast.body.filter((n) => n.type === "ImportDeclaration").map((n) => String(n.source.value));
+    expect(imports.sort()).toEqual(["@kirocrew/app-sdk", "@kirocrew/app-sdk/ui", "lucide-react", "react", "react/jsx-runtime"]);
+    for (const i of imports) expect(EXTERNAL.has(i), i).toBe(true);
+    // No dynamic imports, no relative chunks: the host loads exactly one file.
+    expect(code).not.toMatch(/\bimport\s*\(/);
+    // Fingerprints of a bundled React or a bundled copy of the SDK.
+    for (const marker of ["__SECRET_INTERNALS", "__CLIENT_INTERNALS", "react.production", "react.development", "react-jsx-runtime", "ReactCurrentOwner", "window.__kirocrew_modules"]) expect(code, marker).not.toContain(marker);
+    // Exactly one export: the page component as default.
+    const exports = ast.body.filter((n) => n.type === "ExportNamedDeclaration" || n.type === "ExportDefaultDeclaration");
+    expect(exports).toHaveLength(1);
+    expect(code).toMatch(/export \{\s*LazarusCrewPage as default\s*\};/);
+  });
+
+  it("is up to date with the sources (rebuild with cd ui && npm run build)", () => {
+    const built = fs.statSync(bundlePath).mtimeMs;
+    for (const f of fs.readdirSync(path.join(root, "ui", "src"))) {
+      if (f.endsWith(".d.ts")) continue;
+      expect(fs.statSync(path.join(root, "ui", "src", f)).mtimeMs, f).toBeLessThanOrEqual(built + 2000);
+    }
+  });
+
+  it("vite.config.ts keeps every host module external", () => {
+    const cfg = readText("ui/vite.config.ts");
+    for (const e of EXTERNAL) expect(cfg).toContain(`"${e}"`);
+    expect(cfg).toContain('fileName: () => "index.mjs"');
+    expect(cfg).toContain('formats: ["es"]');
+  });
+
+  it("is committed: ui/dist is not git-ignored and the SDK is not a dependency", () => {
+    const ignore = readText(".gitignore").split(/\r?\n/).map((l) => l.trim()).filter((l) => l !== "" && !l.startsWith("#"));
+    for (const l of ignore) expect(["dist", "dist/", "ui/dist", "ui/dist/", "*.mjs"]).not.toContain(l);
+    const pkg = readJson("ui/package.json");
+    const deps = { ...rec(pkg["dependencies"]), ...rec(pkg["devDependencies"]) };
+    expect(Object.keys(deps).some((d) => d.startsWith("@kirocrew/"))).toBe(false);
+    expect(fs.existsSync(path.join(root, "ui", "node_modules", "@kirocrew"))).toBe(false);
+  });
+});
+
+describe("ui TypeScript", () => {
+  it("npx tsc --noEmit -p ui passes with 0 errors", () => {
+    const tsc = path.join(root, "ui", "node_modules", "typescript", "bin", "tsc");
+    expect(fs.existsSync(tsc), "run cd ui && npm install first").toBe(true);
+    const r = spawnSync(process.execPath, [tsc, "--noEmit", "-p", "ui"], { cwd: root, encoding: "utf8", timeout: 120_000 });
+    expect(r.stdout + r.stderr).toBe("");
+    expect(r.status).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Studio client (ui/src/lazarus-client.ts), offline with an injected fetch
+// ---------------------------------------------------------------------------
+describe("ui/src/App.tsx", () => {
+  it("never re-runs its initial load because of an unstable SDK client (no fetch loop)", () => {
+    const src = readText("ui/src/App.tsx");
+    // Effects must not depend on the object returned by useAppApi(): the SDK does not document it as memoized.
+    for (const m of src.matchAll(/useEffect\(\(\) => \{[\s\S]*?\}, \[([^\]]*)\]\);/g)) expect((m[1] ?? "").split(",").map((d) => d.trim())).not.toContain("api");
+    expect(src).toContain("const apiRef = useRef(api);");
+    expect(src).not.toMatch(/\bapi\.(get|post|put|patch|del)\(/);
+  });
+});
+
+const json = (body: unknown, status = 200): Response => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+const sse = (frames: unknown[], split = 7): Response => {
+  const text = frames.map((f) => `data: ${JSON.stringify(f)}\n\n`).join("");
+  const enc = new TextEncoder();
+  return new Response(
+    new ReadableStream<Uint8Array>({
+      start(c) {
+        for (let i = 0; i < text.length; i += split) c.enqueue(enc.encode(text.slice(i, i + split)));
+        c.close();
+      },
+    }),
+    { status: 200, headers: { "content-type": "text/event-stream" } }
+  );
+};
+const BASE = "https://studio.example";
+function studio(routes: Record<string, (init: RequestInit | undefined) => Response | Promise<Response>>): { fetch: FetchLike; calls: Array<{ url: string; body: unknown }> } {
+  const calls: Array<{ url: string; body: unknown }> = [];
+  return {
+    calls,
+    fetch: async (url, init) => {
+      calls.push({ url, body: typeof init?.body === "string" ? JSON.parse(init.body) : undefined });
+      const route = routes[url.replace(BASE, "")];
+      return route === undefined ? json({ error: "not found" }, 404) : route(init);
+    },
+  };
+}
+const RESULT = {
+  success: true,
+  name: "legacy-int-halve",
+  modernCode: "const half = Math.trunc(n / 2) || 0;\nhalf;",
+  attempts: 2,
+  fuzzReport: { totalRuns: 100 },
+  typecheck: { passed: true, errorCount: 0, filesChecked: 1, tsVersion: "7.0.2" },
+};
+
+describe("lazarus-client", () => {
+  it("normalizes the Studio URL: https only (http for localhost), no credentials", () => {
+    expect(normalizeStudioUrl("https://lazarus-yf0a.onrender.com/some/path?x=1")).toBe("https://lazarus-yf0a.onrender.com");
+    expect(normalizeStudioUrl("http://localhost:3000")).toBe("http://localhost:3000");
+    expect(normalizeStudioUrl("http://127.0.0.1:3000/")).toBe("http://127.0.0.1:3000");
+    for (const bad of ["", "   ", "not a url", "http://lazarus.example", "ftp://x", "javascript:alert(1)", "file:///etc/passwd", "https://u:p@lazarus.example", 5, null]) {
+      expect(() => normalizeStudioUrl(bad), String(bad)).toThrow(StudioError);
+    }
+  });
+
+  it("verifies a specimen live: scan -> resurrect (SSE) -> mutation audit", async () => {
+    const steps: string[] = [];
+    const s = studio({
+      "/api/scan": () => json({ parsed: true, kind: "script", schema: { n: "integer" }, signatures: ["n: number"] }),
+      "/api/resurrect": () => sse([{ kind: "event", event: { type: "agent_started" } }, { kind: "result", result: RESULT }]),
+      "/api/mutation-audit": () => json({ totalMutants: 3, killed: 3, survived: 0, killRatePercent: 100, baselineVerified: true, mutants: [] }),
+    });
+    const r = await verifySpecimen(BASE, { name: "legacy-int-halve", code: "var half = (n / 2) | 0; half;" }, { fetch: s.fetch, onStep: (x) => steps.push(x) });
+    expect(steps).toEqual(["scan", "resurrect", "audit", "done"]);
+    expect(r).toMatchObject({
+      name: "legacy-int-halve",
+      success: true,
+      attempts: 2,
+      fuzzRuns: 100,
+      schema: { n: "integer" },
+      typecheck: { passed: true, errorCount: 0, filesChecked: 1 },
+      mutation: { ran: true, killed: 3, total: 3, survived: 0, killRatePercent: 100, baselineVerified: true },
+    });
+    expect(s.calls.map((c) => c.url)).toEqual([`${BASE}/api/scan`, `${BASE}/api/resurrect`, `${BASE}/api/mutation-audit`]);
+    expect(s.calls[1]?.body).toMatchObject({ name: "legacy-int-halve", legacyCode: "var half = (n / 2) | 0; half;", schema: { n: "integer" } });
+    expect(s.calls[2]?.body).toEqual({ legacyCode: "var half = (n / 2) | 0; half;", modernCode: RESULT.modernCode, schema: { n: "integer" }, seed: 1337 });
+  });
+
+  it("reports a failed parity with its counterexample and skips the audit", async () => {
+    const s = studio({
+      "/api/scan": () => json({ parsed: true, schema: { text: "string" } }),
+      "/api/resurrect": () => sse([{ kind: "result", result: { ...RESULT, success: false, fuzzReport: { totalRuns: 37, counterexample: { reason: "Output mismatch: legacy=0 vs modern=-0" } } } }]),
+    });
+    const r = await verifySpecimen(BASE, { name: "x", code: "var y = 1; y;" }, { fetch: s.fetch });
+    expect(r).toMatchObject({ success: false, fuzzRuns: 37, counterexample: "Output mismatch: legacy=0 vs modern=-0", mutation: { ran: false } });
+    expect(s.calls.some((c) => c.url.endsWith("/api/mutation-audit"))).toBe(false);
+  });
+
+  it("keeps the parity result when only the audit fails, and says why", async () => {
+    const s = studio({
+      "/api/scan": () => json({ parsed: true, schema: { n: "integer" } }),
+      "/api/resurrect": () => sse([{ kind: "result", result: RESULT }]),
+      "/api/mutation-audit": () => json({ error: "Another mutation audit is running" }, 429),
+    });
+    const r = await verifySpecimen(BASE, { name: "x", code: "var h = (n / 2) | 0; h;" }, { fetch: s.fetch });
+    expect(r.success).toBe(true);
+    expect(r.mutation).toEqual({ ran: false, reason: "Mutation audit: HTTP 429: Another mutation audit is running" });
+  });
+
+  it.each([
+    ["an unparseable snippet", { "/api/scan": () => json({ parsed: false, parseError: "Unexpected token (1:4)" }) }, "invalid-input", "does not parse"],
+    ["a snippet with nothing to fuzz", { "/api/scan": () => json({ parsed: true, schema: {} }) }, "invalid-input", "no function or input"],
+    ["an HTTP error with a message", { "/api/scan": () => json({ error: "Body must be { legacyCode: string }" }, 400) }, "http", "HTTP 400: Body must be"],
+    ["a proxy error page", { "/api/scan": () => new Response("<html>502 Bad Gateway</html>", { status: 502 }) }, "http", "HTTP 502"],
+    ["a stream error frame", { "/api/scan": () => json({ parsed: true, schema: { n: "integer" } }), "/api/resurrect": () => sse([{ kind: "error", message: "sandbox crashed" }]) }, "http", "sandbox crashed"],
+    ["a stream without a result", { "/api/scan": () => json({ parsed: true, schema: { n: "integer" } }), "/api/resurrect": () => sse([{ kind: "event", event: {} }]) }, "protocol", "ended without a result"],
+    ["a malformed stream", { "/api/scan": () => json({ parsed: true, schema: { n: "integer" } }), "/api/resurrect": () => new Response("data: {nope\n\n", { status: 200 }) }, "protocol", "malformed event"],
+    ["a resurrect HTTP error", { "/api/scan": () => json({ parsed: true, schema: { n: "integer" } }), "/api/resurrect": () => json({ error: "legacyCode and schema are required" }, 400) }, "http", "legacyCode and schema are required"],
+  ] as const)("fails cleanly on %s", async (_label, routes, kind, text) => {
+    const s = studio(routes as Record<string, () => Response>);
+    let error: unknown;
+    try {
+      await verifySpecimen(BASE, { name: "x", code: "var y = n | 0; y;" }, { fetch: s.fetch });
+    } catch (err: unknown) {
+      error = err;
+    }
+    expect(error).toBeInstanceOf(StudioError);
+    expect((error as StudioError).kind).toBe(kind);
+    expect((error as StudioError).message).toContain(text);
+  });
+
+  it("maps a browser-blocked (CORS) or unreachable call to a network error that says so", async () => {
+    const blocked: FetchLike = async () => {
+      throw new TypeError("Failed to fetch");
+    };
+    const err = await verifySpecimen(BASE, { name: "x", code: "var y = 1; y;" }, { fetch: blocked }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(StudioError);
+    expect((err as StudioError).kind).toBe("network");
+    expect((err as StudioError).message).toContain("CORS");
+  });
+
+  it("refuses an invalid URL or an empty / oversized snippet before any request", async () => {
+    const s = studio({});
+    for (const [url, code] of [["http://lazarus.example", "var y = 1; y;"], [BASE, "   "], [BASE, "x".repeat(64_001)]] as const) {
+      await expect(verifySpecimen(url, { name: "x", code }, { fetch: s.fetch })).rejects.toBeInstanceOf(StudioError);
+    }
+    expect(s.calls).toEqual([]);
+  });
+
+  it("times out a hung resurrection and aborts the request", async () => {
+    let signal: AbortSignal | undefined;
+    const s: FetchLike = async (url, init) => {
+      if (url.endsWith("/api/scan")) return json({ parsed: true, schema: { n: "integer" } });
+      signal = init?.signal ?? undefined;
+      return new Promise<Response>((_, reject) => init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError"))));
+    };
+    const ctl = new AbortController();
+    setTimeout(() => ctl.abort(), 50);
+    const err = await verifySpecimen(BASE, { name: "x", code: "var y = n | 0; y;" }, { fetch: s, signal: ctl.signal }).catch((e: unknown) => e);
+    expect((err as StudioError).kind).toBe("aborted");
+    expect(signal?.aborted).toBe(true);
+  });
+
+  it("parses SSE frames split across arbitrary chunk boundaries and CRLF line endings", async () => {
+    for (const split of [1, 3, 11, 1000]) {
+      expect(await readResurrectStream(sse([{ kind: "event", event: { n: 1 } }, { kind: "result", result: { ok: split } }], split))).toEqual({ ok: split });
+    }
+    const crlf = new Response(`data: ${JSON.stringify({ kind: "result", result: { crlf: true } })}\r\n\r\n`, { status: 200 });
+    expect(await readResurrectStream(crlf)).toEqual({ crlf: true });
+  });
+
+  it("health: online, reachable without CORS, or offline", async () => {
+    expect(await checkStudio(BASE, { fetch: async () => json({ status: "ok", service: "lazarus-operating-table" }) })).toMatchObject({ state: "online", service: "lazarus-operating-table" });
+    const noCors: FetchLike = async (_url, init) => {
+      if (init?.mode === "no-cors") return new Response(null, { status: 200 });
+      throw new TypeError("Failed to fetch");
+    };
+    expect(await checkStudio(BASE, { fetch: noCors })).toMatchObject({ state: "reachable-no-cors" });
+    const down: FetchLike = async () => {
+      throw new TypeError("Failed to fetch");
+    };
+    expect((await checkStudio(BASE, { fetch: down })).state).toBe("offline");
+    expect(await checkStudio("http://evil.example", { fetch: down })).toMatchObject({ state: "offline" });
+    expect((await checkStudio(BASE, { fetch: async () => json({ status: "down" }) })).state).toBe("offline");
+  });
+
+  it("builds the Studio's #specimen= lab link for the built-in specimens, capped at 4 KB", () => {
+    expect(SPECIMENS.map((s) => s.id)).toEqual(["stringHash32", "legacy-int-halve"]);
+    for (const s of SPECIMENS) {
+      const link = studioLabLink(DEFAULT_STUDIO_URL, s);
+      expect(link?.startsWith("https://lazarus-yf0a.onrender.com/#specimen=")).toBe(true);
+      const b64 = (link ?? "").split("#specimen=")[1] ?? "";
+      expect(b64).toMatch(/^[A-Za-z0-9_-]+$/);
+      expect(JSON.parse(Buffer.from(b64, "base64url").toString("utf8"))).toEqual({ v: 1, name: s.name, code: s.code });
+    }
+    expect(studioLabLink(DEFAULT_STUDIO_URL, { name: "big", code: "var x = 1;\n".repeat(400) })).toBeUndefined();
+    expect(studioLabLink("http://evil.example", SPECIMENS[0] ?? { name: "", code: "" })).toBeUndefined();
+    expect(studioLabLink(DEFAULT_STUDIO_URL, { name: "<b>x</b>", code: "1;" })).toContain("#specimen=");
+    expect(MAX_LINK_CHARS).toBe(4096);
+  });
+});
+
+describe("repository", () => {
+  it("has an MIT LICENSE for Ashlesha Anjarkar, 2026", () => {
+    const license = readText("LICENSE");
+    expect(license.startsWith("MIT License")).toBe(true);
+    expect(license).toContain("Copyright (c) 2026 Ashlesha Anjarkar");
+  });
+
+  it("README has the install commands, a screenshot placeholder and the link back to Lazarus", () => {
+    const readme = readText("README.md");
+    expect(readme).toContain("kirocrew app install https://github.com/anjarkar25-max/lazarus-kiro-crew.git --ref main");
+    expect(readme).toContain("http://localhost:5476/api/apps/install");
+    expect(readme).toContain("https://github.com/anjarkar25-max/lazarus");
+    expect(readme).toMatch(/screenshot/i);
+  });
+
+  it("has the crew-app-standards steering file", () => {
+    const steering = readText(".kiro/steering/crew-app-standards.md");
+    for (const s of ["app.json", "external", "ui/dist/index.mjs", "permissions.api"]) expect(steering).toContain(s);
+  });
+});

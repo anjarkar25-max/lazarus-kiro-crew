@@ -1,0 +1,83 @@
+# Lazarus Resurrection Crew
+
+An installable [Kiro Crew](https://kiro.dev/docs/crew/apps.md) app for
+**[Lazarus](https://github.com/anjarkar25-max/lazarus)**, the engine that resurrects legacy ES5 / CommonJS code into
+ES2022 and strict TypeScript, and proves the rewrite is behaviour-preserving:
+- exact `Object.is` differential fuzzing in an isolated sandbox, with speculative AST-rule rollback;
+- AST mutation audits that attack the proof itself ("Prove the Proof");
+- a `tsc --strict: 0 errors` gate on every export.
+
+Live Lazarus Studio: https://lazarus-yf0a.onrender.com
+
+> **Screenshot placeholder:** a capture of the `/apps/lazarus-crew` page goes here (`docs/screenshot.png`).
+<!-- Replace the line above with ![Lazarus Crew dashboard](docs/screenshot.png) once the image is committed. -->
+
+
+## What it adds to Kiro Crew
+| Piece | What it does |
+|---|---|
+| `agents/lazarus-archaeologist.json` | Scans legacy CommonJS / ES5, maps `require('./...')` graphs, flags `x \| 0` and prototype patterns, and hands modules to the Necromancer. |
+| `agents/lazarus-necromancer.json` | Modernizes with Lazarus to ES2022 + strict TypeScript, accepts only `tsc --strict: 0 errors`, and rolls a rule back on a counterexample. |
+| `agents/lazarus-exorcist.json` | Enforces exact `Object.is` parity (`-0`, `NaN`, 32-bit overflow) and mutation kill strength before approving a PR export. |
+| `skills/resurrect-repo` | Triggered by *resurrect, legacy, commonjs, es5, modernize*: audit a folder, verify parity with the Lazarus CLI or Studio, export a typed PR bundle. |
+| `skills/prove-parity-and-mutants` | Triggered by *parity, mutation, exorcist, fuzz, tsc*: the `-0` / `NaN` / `\| 0` invariants and the mutation audit. |
+| Cron `nightly-legacy-audit` | `0 3 * * 1-5`, run by the Archaeologist. Read-only report on `targetLegacyDir`. Ships **paused** (`enabled: false`): resume it in Crew's cron list once it is configured. |
+| Cmd+K commands | *Lazarus: Resurrect legacy CommonJS* and *Lazarus: Mutation + tsc --strict parity audit*. |
+| Page `/apps/lazarus-crew` | Crew status, cron and engine stat cards; the Quick Legacy Resurrection Launcher; the crew roster; settings. |
+
+## Architecture
+```
+Kiro Crew Gateway ──loads──> app.json ──registers──> agents/ · skills/ · crons · Cmd+K commands
+        │
+        └─ dashboard ──imports──> ui/dist/index.mjs  (React, lucide-react and @kirocrew/app-sdk come from the host import map)
+                                   │  useAppApi: GET /api/status, GET /api/crons, GET|PUT /api/apps/lazarus-crew/config
+                                   │  useChatLauncher: dispatch a specimen to lazarus-archaeologist / lazarus-necromancer
+                                   └─ fetch ──> Lazarus Studio: POST /api/scan → /api/resurrect (SSE) → /api/mutation-audit
+```
+- `ui/src/App.tsx` is the page (default export). `ui/src/lazarus-client.ts` is the Studio client with no React: URL
+  checks, per-request timeouts, SSE parsing and typed errors.
+- `ui/src/kirocrew-sdk.d.ts` declares the SDK. The SDK is never installed or bundled.
+- `ui/vite.config.ts` builds one ESM file, `ui/dist/index.mjs`, with the host modules external. The bundle is
+  committed because Kiro Crew loads it as is.
+
+### Live verification and CORS
+**Verify live on Lazarus Studio** calls the configured Studio from the dashboard in the browser. The public Studio
+does not send CORS headers today, so the browser blocks those calls from the Crew dashboard's origin. The page detects
+this and says so: the engine card shows *Reachable*, and the launcher reports a network/CORS error. You still have two
+working paths:
+- **Dispatch to Archaeologist / Necromancer:** the agents run Lazarus through its CLI.
+- **Open in Lazarus Studio:** this opens the same specimen in the Studio through its `#specimen=` lab link.
+
+Live verification works when the Studio allows the dashboard's origin. That can be a local Studio
+(`http://localhost:3000` with CORS enabled) or a future Studio release with CORS.
+
+## Install
+Requires Kiro Crew 0.13.0 or later. The app installs disabled, so enable it afterwards.
+```bash
+kirocrew app install https://github.com/anjarkar25-max/lazarus-kiro-crew.git --ref main
+kirocrew app enable lazarus-crew
+```
+From a local checkout, using the Gateway REST API:
+```bash
+curl -X POST http://localhost:5476/api/apps/install -H 'Content-Type: application/json' -d '{"source": "./lazarus-kiro-crew"}'
+curl -X POST http://localhost:5476/api/apps/lazarus-crew/enable
+```
+Settings, on the app page or in `setup.configSchema`:
+- `lazarusStudioUrl`: default `https://lazarus-yf0a.onrender.com`.
+- `targetLegacyDir`: default `./src`.
+
+The agents run Lazarus from a checkout:
+`git clone https://github.com/anjarkar25-max/lazarus && cd lazarus && npm install`.
+
+## Develop
+```bash
+npm install                          # root: Vitest, TypeScript, acorn, yaml
+cd ui && npm install && npm run build # type-checks, then writes ui/dist/index.mjs
+cd .. && npm test                    # manifest rules, agents, skills, bundle externals, Studio client, ui type check
+npx tsc --noEmit && npx tsc --noEmit -p ui
+```
+Rebuild `ui/dist/index.mjs` after every UI change and commit it. A test fails when the bundle is older than the
+sources.
+
+## License
+MIT © 2026 Ashlesha Anjarkar. See [LICENSE](LICENSE).

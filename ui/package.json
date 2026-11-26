@@ -1,0 +1,18 @@
+{
+  "name": "lazarus-crew-ui",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Dashboard page of the lazarus-crew Kiro Crew app. React, lucide-react and @kirocrew/app-sdk are provided by the host at runtime.",
+  "scripts": {
+    "build": "tsc --noEmit && vite build",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/react": "^19.3.3",
+    "@vitejs/plugin-react": "^5.2.0",
+    "lucide-react": "^1.81.0",
+    "typescript": "^7.0.2",
+    "vite": "^7.3.8"
+  }
+}

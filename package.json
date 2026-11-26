@@ -1,0 +1,25 @@
+{
+  "name": "lazarus-kiro-crew",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Lazarus Resurrection Crew: an installable Kiro Crew app for the Lazarus legacy JavaScript resurrection engine.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Ashlesha Anjarkar",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/anjarkar25-max/lazarus-kiro-crew.git"
+  },
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p ui",
+    "build:ui": "cd ui && npm install && npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "acorn": "^8.19.0",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2",
+    "yaml": "^2.9.1"
+  }
+}

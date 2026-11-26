@@ -1,0 +1,584 @@
+import { jsxs, Fragment, jsx } from "react/jsx-runtime";
+import { useAppApi, useAppInfo, useNotify, useChatLauncher, useAppEvents } from "@kirocrew/app-sdk";
+import { PageHeader, StatCard, Card, CardTitle, Btn, Input, Badge, EmptyState } from "@kirocrew/app-sdk/ui";
+import { Zap, Send, ShieldCheck, Activity, CalendarClock } from "lucide-react";
+import { useState, useRef, useCallback, useEffect } from "react";
+class StudioError extends Error {
+  constructor(kind, message, status) {
+    super(message);
+    this.kind = kind;
+    this.status = status;
+    this.name = "StudioError";
+  }
+  kind;
+  status;
+}
+const DEFAULT_STUDIO_URL = "https://lazarus-yf0a.onrender.com";
+const TIMEOUTS = { health: 5e3, scan: 1e4, resurrect: 6e4, audit: 45e3 };
+const MAX_SPECIMEN_CHARS = 64e3;
+const MAX_LINK_CHARS = 4096;
+function normalizeStudioUrl(raw) {
+  if (typeof raw !== "string" || raw.trim() === "") throw new StudioError("invalid-url", "Set a Lazarus Studio URL first.");
+  let url;
+  try {
+    url = new URL(raw.trim());
+  } catch {
+    throw new StudioError("invalid-url", `"${raw}" is not a valid URL.`);
+  }
+  const local = url.hostname === "localhost" || url.hostname === "127.0.0.1";
+  if (url.protocol !== "https:" && !(url.protocol === "http:" && local)) {
+    throw new StudioError("invalid-url", "The Lazarus Studio URL must use https:// (http:// is allowed only for localhost).");
+  }
+  if (url.username !== "" || url.password !== "") throw new StudioError("invalid-url", "The Lazarus Studio URL must not contain credentials.");
+  return url.origin;
+}
+const defaultFetch = (input, init) => fetch(input, init);
+async function withDeadline(ms, what, parent, work) {
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, ms);
+  const onParentAbort = () => controller.abort();
+  if (parent !== void 0) {
+    if (parent.aborted) controller.abort();
+    else parent.addEventListener("abort", onParentAbort, { once: true });
+  }
+  try {
+    return await work(controller.signal);
+  } catch (err) {
+    if (err instanceof StudioError) throw err;
+    if (timedOut) throw new StudioError("timeout", `${what}: no answer within ${Math.round(ms / 1e3)} s.`);
+    if (controller.signal.aborted) throw new StudioError("aborted", `${what} was cancelled.`);
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new StudioError(
+      "network",
+      `${what} failed: the Studio is unreachable, or the browser blocked the request because the Studio does not allow cross-origin calls (CORS). (${detail})`
+    );
+  } finally {
+    clearTimeout(timer);
+    parent?.removeEventListener("abort", onParentAbort);
+  }
+}
+async function readJson(response, what) {
+  const text = await response.text();
+  let data;
+  try {
+    data = text === "" ? null : JSON.parse(text);
+  } catch {
+    throw new StudioError(
+      response.ok ? "protocol" : "http",
+      `${what}: ${response.ok ? "the Studio returned a non-JSON body" : `HTTP ${response.status}`} (${text.slice(0, 120).trim() || "empty"})`,
+      response.status
+    );
+  }
+  if (!response.ok) {
+    const message = isRecord$1(data) && typeof data["error"] === "string" ? data["error"] : "no error message";
+    throw new StudioError("http", `${what}: HTTP ${response.status}: ${message}`, response.status);
+  }
+  return data;
+}
+const isRecord$1 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+async function postJson(base, path, body, ms, what, opts) {
+  const fetchImpl = opts.fetch ?? defaultFetch;
+  return withDeadline(ms, what, opts.signal, async (signal) => {
+    const response = await fetchImpl(base + path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal });
+    return readJson(response, what);
+  });
+}
+async function checkStudio(rawUrl, opts = {}) {
+  let base;
+  try {
+    base = normalizeStudioUrl(rawUrl);
+  } catch (err) {
+    return { state: "offline", error: err instanceof Error ? err.message : String(err) };
+  }
+  const fetchImpl = opts.fetch ?? defaultFetch;
+  const ms = opts.timeoutMs ?? TIMEOUTS.health;
+  const started = Date.now();
+  try {
+    const data = await withDeadline(ms, "Health check", opts.signal, async (signal) => readJson(await fetchImpl(`${base}/health`, { signal }), "Health check"));
+    const service = isRecord$1(data) && typeof data["service"] === "string" ? data["service"] : "lazarus";
+    if (!isRecord$1(data) || data["status"] !== "ok") return { state: "offline", error: "Health check: unexpected answer from /health" };
+    return { state: "online", service, ms: Date.now() - started };
+  } catch (err) {
+    if (!(err instanceof StudioError) || err.kind !== "network") return { state: "offline", error: err instanceof Error ? err.message : String(err) };
+  }
+  try {
+    await withDeadline(ms, "Health check", opts.signal, (signal) => fetchImpl(`${base}/health`, { signal, mode: "no-cors" }));
+    return { state: "reachable-no-cors", ms: Date.now() - started };
+  } catch (err) {
+    return { state: "offline", error: err instanceof Error ? err.message : String(err) };
+  }
+}
+const KINDS = ["integer", "number", "string", "boolean", "json"];
+const isFlatSchema = (v) => isRecord$1(v) && Object.values(v).every((k) => typeof k === "string" && KINDS.includes(k));
+async function readResurrectStream(response, signal) {
+  if (!response.ok) {
+    await readJson(response, "Resurrection");
+    throw new StudioError("http", `Resurrection: HTTP ${response.status}`, response.status);
+  }
+  if (response.body === null) throw new StudioError("protocol", "Resurrection: the Studio sent no event stream.");
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const frame = (raw) => {
+    const data = raw.split(/\r?\n/).filter((l) => l.startsWith("data:")).map((l) => l.slice(5).replace(/^ /, "")).join("\n");
+    if (data === "") return void 0;
+    let parsed;
+    try {
+      parsed = JSON.parse(data);
+    } catch {
+      throw new StudioError("protocol", `Resurrection: malformed event (${data.slice(0, 80)})`);
+    }
+    if (!isRecord$1(parsed)) throw new StudioError("protocol", "Resurrection: malformed event");
+    if (parsed["kind"] === "error") throw new StudioError("http", `Resurrection failed on the Studio: ${typeof parsed["message"] === "string" ? parsed["message"] : "unknown error"}`);
+    if (parsed["kind"] === "result") {
+      if (!isRecord$1(parsed["result"])) throw new StudioError("protocol", "Resurrection: the result frame has no result");
+      return parsed["result"];
+    }
+    return void 0;
+  };
+  try {
+    for (; ; ) {
+      if (signal?.aborted) throw new StudioError("aborted", "Resurrection was cancelled.");
+      const { done, value } = await reader.read();
+      buffer += decoder.decode(value, { stream: !done });
+      const parts = buffer.split(/\r?\n\r?\n/);
+      buffer = done ? "" : parts.pop() ?? "";
+      for (const part of parts) {
+        const result = frame(part);
+        if (result !== void 0) return result;
+      }
+      if (done) break;
+    }
+  } finally {
+    await reader.cancel().catch(() => void 0);
+  }
+  throw new StudioError("protocol", "Resurrection: the stream ended without a result.");
+}
+function summarizeTypecheck(v) {
+  if (!isRecord$1(v) || typeof v["errorCount"] !== "number") return void 0;
+  return { passed: v["passed"] === true || v["errorCount"] === 0, errorCount: v["errorCount"], filesChecked: typeof v["filesChecked"] === "number" ? v["filesChecked"] : 0 };
+}
+async function verifySpecimen(rawUrl, specimen, opts = {}) {
+  const base = normalizeStudioUrl(rawUrl);
+  const code = specimen.code;
+  if (code.trim() === "") throw new StudioError("invalid-input", "Paste a legacy snippet or pick a built-in specimen first.");
+  if (code.length > MAX_SPECIMEN_CHARS) throw new StudioError("invalid-input", `The snippet is ${code.length} characters; the Studio accepts at most ${MAX_SPECIMEN_CHARS}.`);
+  opts.onStep?.("scan");
+  const scan = await postJson(base, "/api/scan", { legacyCode: code }, TIMEOUTS.scan, "Scan", opts);
+  if (!isRecord$1(scan)) throw new StudioError("protocol", "Scan: unexpected answer");
+  if (scan["parsed"] !== true) throw new StudioError("invalid-input", `The snippet does not parse: ${typeof scan["parseError"] === "string" ? scan["parseError"] : "syntax error"}`);
+  const rawSchema = scan["schema"];
+  const schema = isFlatSchema(rawSchema) ? rawSchema : isRecord$1(rawSchema) && Object.values(rawSchema).every(isFlatSchema) ? rawSchema : void 0;
+  if (schema === void 0 || Object.keys(schema).length === 0) throw new StudioError("invalid-input", "Scan: Lazarus found no function or input to fuzz in this snippet.");
+  const name = specimen.name.trim() !== "" ? specimen.name.trim() : typeof scan["functionName"] === "string" ? scan["functionName"] : "specimen";
+  opts.onStep?.("resurrect");
+  const fetchImpl = opts.fetch ?? defaultFetch;
+  const result = await withDeadline(TIMEOUTS.resurrect, "Resurrection", opts.signal, async (signal) => {
+    const response = await fetchImpl(`${base}/api/resurrect`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name, legacyCode: code, schema, provenance: { kind: "paste", label: "Kiro Crew: lazarus-crew" } }),
+      signal
+    });
+    return readResurrectStream(response, signal);
+  });
+  const fuzz = isRecord$1(result["fuzzReport"]) ? result["fuzzReport"] : {};
+  const counterexample = isRecord$1(fuzz["counterexample"]) && typeof fuzz["counterexample"]["reason"] === "string" ? fuzz["counterexample"]["reason"] : void 0;
+  const success = result["success"] === true;
+  const modernCode = typeof result["modernCode"] === "string" ? result["modernCode"] : "";
+  const typecheck = summarizeTypecheck(result["typecheck"]);
+  let mutation;
+  if (!success) {
+    mutation = { ran: false, reason: "Parity was not proven, so there is no verified code to attack." };
+  } else if (!isFlatSchema(schema)) {
+    mutation = { ran: false, reason: "Multi-export module: run the audit per function in the Studio." };
+  } else if (Object.keys(schema).length > 16) {
+    mutation = { ran: false, reason: "The audit accepts at most 16 parameters." };
+  } else {
+    opts.onStep?.("audit");
+    try {
+      const audit = await postJson(base, "/api/mutation-audit", { legacyCode: code, modernCode, schema, seed: 1337 }, TIMEOUTS.audit, "Mutation audit", opts);
+      if (!isRecord$1(audit) || typeof audit["killed"] !== "number" || typeof audit["totalMutants"] !== "number") throw new StudioError("protocol", "Mutation audit: unexpected answer");
+      mutation = {
+        ran: true,
+        killed: audit["killed"],
+        total: audit["totalMutants"],
+        survived: typeof audit["survived"] === "number" ? audit["survived"] : audit["totalMutants"] - audit["killed"],
+        killRatePercent: typeof audit["killRatePercent"] === "number" ? audit["killRatePercent"] : 0,
+        baselineVerified: audit["baselineVerified"] === true
+      };
+    } catch (err) {
+      if (err instanceof StudioError && err.kind === "aborted") throw err;
+      mutation = { ran: false, reason: err instanceof Error ? err.message : String(err) };
+    }
+  }
+  opts.onStep?.("done");
+  return {
+    name,
+    schema,
+    success,
+    attempts: typeof result["attempts"] === "number" ? result["attempts"] : 0,
+    fuzzRuns: typeof fuzz["totalRuns"] === "number" ? fuzz["totalRuns"] : 0,
+    ...counterexample !== void 0 ? { counterexample } : {},
+    ...typecheck !== void 0 ? { typecheck } : {},
+    mutation,
+    modernCode
+  };
+}
+function studioLabLink(rawUrl, specimen) {
+  let base;
+  try {
+    base = normalizeStudioUrl(rawUrl);
+  } catch {
+    return void 0;
+  }
+  if (specimen.code.trim() === "") return void 0;
+  const name = /^[A-Za-z0-9_$.-]{0,80}$/.test(specimen.name) ? specimen.name : "";
+  const bytes = new TextEncoder().encode(JSON.stringify({ v: 1, name, code: specimen.code }));
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  const hash = "#specimen=" + btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  return hash.length > MAX_LINK_CHARS ? void 0 : `${base}/${hash}`;
+}
+const SPECIMENS = [
+  {
+    id: "stringHash32",
+    label: "stringHash32",
+    name: "stringHash32",
+    code: "var h = 0; for (var i = 0; i < text.length; i++) { h = (h * 31 + text.charCodeAt(i)) | 0; } h;",
+    note: "32-bit string hash: the | 0 truncation rule must be rolled back because the loop depends on int32 wrap-around."
+  },
+  {
+    id: "legacy-int-halve",
+    label: "legacy-int-halve",
+    name: "legacy-int-halve",
+    code: "var half = (n / 2) | 0; half;",
+    note: "ES5 integer halving: (n / 2) | 0 truncates toward zero and maps -0 to 0."
+  }
+];
+const APP = "lazarus-crew";
+const CONFIG_PATH = `/api/apps/${APP}/config`;
+const CRON_NAME = "nightly-legacy-audit";
+const CRON_EXPR = "0 3 * * 1-5";
+const AGENTS = [
+  { name: "lazarus-archaeologist", role: "Scans legacy CommonJS / ES5, maps require('./...') graphs, flags | 0 and prototype risks." },
+  { name: "lazarus-necromancer", role: "Modernizes to ES2022 + strict TypeScript; accepts only tsc --strict: 0 errors; rolls back on counterexamples." },
+  { name: "lazarus-exorcist", role: "Enforces exact Object.is parity (-0, NaN, 32-bit overflow) and mutation kill strength before PR export." }
+];
+const SKILLS = [
+  { name: "resurrect-repo", triggers: "resurrect, legacy, commonjs, es5, modernize" },
+  { name: "prove-parity-and-mutants", triggers: "parity, mutation, exorcist, fuzz, tsc" }
+];
+const DEFAULT_CONFIG = { lazarusStudioUrl: DEFAULT_STUDIO_URL, targetLegacyDir: "./src" };
+const isRecord = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+const errorText = (err) => err instanceof Error ? err.message : String(err);
+function readConfig(data) {
+  const src = isRecord(data) && isRecord(data["config"]) ? data["config"] : data;
+  if (!isRecord(src)) return DEFAULT_CONFIG;
+  return {
+    lazarusStudioUrl: typeof src["lazarusStudioUrl"] === "string" && src["lazarusStudioUrl"] !== "" ? src["lazarusStudioUrl"] : DEFAULT_CONFIG.lazarusStudioUrl,
+    targetLegacyDir: typeof src["targetLegacyDir"] === "string" && src["targetLegacyDir"] !== "" ? src["targetLegacyDir"] : DEFAULT_CONFIG.targetLegacyDir
+  };
+}
+function readCron(data) {
+  const list = Array.isArray(data) ? data : isRecord(data) ? Object.values(data).find(Array.isArray) ?? [] : [];
+  const job = list.find((j) => isRecord(j) && typeof j["name"] === "string" && j["name"].includes(CRON_NAME));
+  if (!isRecord(job)) return { found: false, paused: true, schedule: CRON_EXPR };
+  const paused = job["enabled"] === false || job["paused"] === true || job["status"] === "paused";
+  const next = job["next_run"] ?? job["nextRun"];
+  return { found: true, paused, schedule: typeof job["cron_expr"] === "string" ? job["cron_expr"] : CRON_EXPR, ...typeof next === "string" ? { nextRun: next } : {} };
+}
+const STEP_LABEL = { scan: "Scanning (POST /api/scan)", resurrect: "Resurrecting + fuzzing (POST /api/resurrect)", audit: "Mutation audit (POST /api/mutation-audit)", done: "Done" };
+function LazarusCrewPage() {
+  const api = useAppApi();
+  const info = useAppInfo();
+  const notify = useNotify();
+  const launch = useChatLauncher();
+  const [status, setStatus] = useState({ state: "loading" });
+  const [cron, setCron] = useState({ state: "loading" });
+  const [health, setHealth] = useState(null);
+  const [config, setConfig] = useState(DEFAULT_CONFIG);
+  const [draft, setDraft] = useState(DEFAULT_CONFIG);
+  const [configNote, setConfigNote] = useState("");
+  const [notifications, setNotifications] = useState(0);
+  const [sessionEvents, setSessionEvents] = useState(0);
+  const [name, setName] = useState(SPECIMENS[0]?.name ?? "");
+  const [code, setCode] = useState(SPECIMENS[0]?.code ?? "");
+  const [step, setStep] = useState(null);
+  const [report, setReport] = useState(null);
+  const [verifyError, setVerifyError] = useState("");
+  const abortRef = useRef(null);
+  useAppEvents("notification", () => setNotifications((n) => n + 1));
+  useAppEvents("slots", () => setSessionEvents((n) => n + 1));
+  const apiRef = useRef(api);
+  apiRef.current = api;
+  const healthSeq = useRef(0);
+  const refreshHealth = useCallback((url) => {
+    const mine = ++healthSeq.current;
+    setHealth(null);
+    void checkStudio(url).then((h) => {
+      if (mine === healthSeq.current) setHealth(h);
+    });
+  }, []);
+  useEffect(() => {
+    let live = true;
+    const client = apiRef.current;
+    client.get("/api/status").then(
+      (v) => live && setStatus({ state: "ok", value: isRecord(v) ? v : {} }),
+      (e) => live && setStatus({ state: "error", error: errorText(e) })
+    );
+    client.get("/api/crons").then(
+      (v) => live && setCron({ state: "ok", value: readCron(v) }),
+      (e) => live && setCron({ state: "error", error: errorText(e) })
+    );
+    client.get(CONFIG_PATH).then(
+      (v) => {
+        if (!live) return;
+        const c = readConfig(v);
+        setConfig(c);
+        setDraft(c);
+        refreshHealth(c.lazarusStudioUrl);
+      },
+      () => live && refreshHealth(DEFAULT_CONFIG.lazarusStudioUrl)
+    );
+    return () => {
+      live = false;
+      healthSeq.current++;
+      abortRef.current?.abort();
+    };
+  }, [refreshHealth]);
+  async function saveConfig() {
+    let url;
+    try {
+      url = normalizeStudioUrl(draft.lazarusStudioUrl);
+    } catch (err) {
+      setConfigNote(errorText(err));
+      return;
+    }
+    const dir = draft.targetLegacyDir.trim() || "./src";
+    if (dir.startsWith("/") || /^[A-Za-z]:/.test(dir) || dir.split(/[\\/]/).includes("..")) {
+      setConfigNote("targetLegacyDir must be a relative path inside the project (no .. segments).");
+      return;
+    }
+    const next = { lazarusStudioUrl: url, targetLegacyDir: dir };
+    try {
+      await apiRef.current.put(CONFIG_PATH, next);
+      setConfig(next);
+      setDraft(next);
+      setConfigNote("Saved.");
+      notify("Lazarus Crew settings saved");
+      refreshHealth(url);
+    } catch (err) {
+      setConfigNote("Could not save: " + errorText(err));
+    }
+  }
+  function pickSpecimen(id) {
+    const s = SPECIMENS.find((x) => x.id === id);
+    if (!s) return;
+    setName(s.name);
+    setCode(s.code);
+    setReport(null);
+    setVerifyError("");
+  }
+  function dispatch(agent) {
+    if (code.trim() === "") {
+      setVerifyError("Paste a legacy snippet or pick a built-in specimen first.");
+      return;
+    }
+    const message = agent === "lazarus-archaeologist" ? `Scan this legacy specimen "${name || "specimen"}" for risky patterns (| 0, prototypes, var, require) and suggest a fuzz schema, then hand it to lazarus-necromancer:
+
+\`\`\`js
+${code}
+\`\`\`` : `Resurrect this legacy specimen "${name || "specimen"}" with Lazarus (resurrect-repo skill). Prove exact Object.is parity and report tsc --strict:
+
+\`\`\`js
+${code}
+\`\`\``;
+    launch({ agent, message });
+  }
+  async function verify() {
+    abortRef.current?.abort();
+    const ctl = new AbortController();
+    abortRef.current = ctl;
+    setReport(null);
+    setVerifyError("");
+    try {
+      const r = await verifySpecimen(config.lazarusStudioUrl, { name, code }, { signal: ctl.signal, onStep: setStep });
+      if (ctl.signal.aborted) return;
+      setReport(r);
+      notify(r.success ? `Parity proven for ${r.name}` : `Parity NOT proven for ${r.name}`);
+    } catch (err) {
+      if (ctl.signal.aborted && !(err instanceof StudioError && err.kind === "timeout")) return;
+      setVerifyError(errorText(err));
+    } finally {
+      if (abortRef.current === ctl) {
+        abortRef.current = null;
+        setStep(null);
+      }
+    }
+  }
+  const busy = step !== null;
+  const link = studioLabLink(config.lazarusStudioUrl, { name, code });
+  const statusValue = status.state === "loading" ? "..." : status.state === "error" ? "Unavailable" : "Online";
+  const statusDetail = status.state === "ok" ? [typeof status.value["version"] === "string" ? `v${status.value["version"]}` : "", typeof status.value["provider"] === "string" ? status.value["provider"] : ""].filter(Boolean).join(" · ") : status.state === "error" ? status.error : "";
+  const cronValue = cron.state === "loading" ? "..." : cron.state === "error" ? "Unavailable" : !cron.value.found ? "Not registered" : cron.value.paused ? "Paused" : "Active";
+  const engineValue = health === null ? "Checking..." : health.state === "online" ? "Connected" : health.state === "reachable-no-cors" ? "Reachable" : "Offline";
+  return /* @__PURE__ */ jsxs(Fragment, { children: [
+    /* @__PURE__ */ jsx(PageHeader, { title: "Lazarus Resurrection Crew", subtitle: `Legacy ES5 / CommonJS → ES2022 + strict TypeScript with exact Object.is parity · ${info.name} v${info.version}` }),
+    /* @__PURE__ */ jsxs("div", { className: "px-6 pb-8 overflow-y-auto flex-1 min-h-0", children: [
+      /* @__PURE__ */ jsxs("div", { className: "grid gap-3.5 grid-cols-[repeat(auto-fit,minmax(180px,1fr))] mb-6", children: [
+        /* @__PURE__ */ jsx(StatCard, { label: "Crew status", value: statusValue, accent: status.state === "ok" }),
+        /* @__PURE__ */ jsx(StatCard, { label: "Nightly legacy audit", value: cronValue, accent: cron.state === "ok" && cron.value.found && !cron.value.paused }),
+        /* @__PURE__ */ jsx(StatCard, { label: "Lazarus Engine", value: engineValue, accent: health?.state === "online" }),
+        /* @__PURE__ */ jsx(StatCard, { label: "Notifications · session events", value: `${notifications} · ${sessionEvents}` })
+      ] }),
+      /* @__PURE__ */ jsxs("p", { className: "text-xs text-muted mb-6", children: [
+        statusDetail ? `Crew: ${statusDetail}. ` : "",
+        health?.state === "online" && `Engine: ${health.service} at ${config.lazarusStudioUrl} answered in ${health.ms} ms. `,
+        health?.state === "reachable-no-cors" && `Engine: ${config.lazarusStudioUrl} answered, but it sends no CORS headers, so the browser blocks live verification from this page. Dispatch to an agent or open the specimen in the Studio instead. `,
+        health?.state === "offline" && `Engine: ${health.error} `
+      ] }),
+      /* @__PURE__ */ jsxs(Card, { className: "mb-6", children: [
+        /* @__PURE__ */ jsxs(CardTitle, { children: [
+          /* @__PURE__ */ jsx(Zap, { size: 16, className: "inline mr-2" }),
+          "Quick Legacy Resurrection Launcher"
+        ] }),
+        /* @__PURE__ */ jsxs("div", { className: "flex flex-wrap gap-2 items-center mb-3", children: [
+          SPECIMENS.map((s) => /* @__PURE__ */ jsx(Btn, { onClick: () => pickSpecimen(s.id), title: s.note, disabled: busy, children: s.label }, s.id)),
+          /* @__PURE__ */ jsx(Input, { value: name, onChange: (e) => setName(e.target.value), placeholder: "Specimen name", "aria-label": "Specimen name" })
+        ] }),
+        /* @__PURE__ */ jsx(
+          "textarea",
+          {
+            value: code,
+            onChange: (e) => {
+              setCode(e.target.value);
+              setReport(null);
+            },
+            spellCheck: false,
+            rows: 6,
+            "aria-label": "Legacy JavaScript",
+            placeholder: "Paste a legacy ES5 / CommonJS snippet, e.g. var half = (n / 2) | 0; half;",
+            className: "w-full font-mono text-xs rounded-md border border-border bg-transparent p-3 mb-3"
+          }
+        ),
+        /* @__PURE__ */ jsxs("div", { className: "flex flex-wrap gap-2 items-center", children: [
+          /* @__PURE__ */ jsxs(Btn, { onClick: () => dispatch("lazarus-archaeologist"), disabled: busy, children: [
+            /* @__PURE__ */ jsx(Send, { size: 14, className: "inline mr-1" }),
+            "Dispatch to Archaeologist"
+          ] }),
+          /* @__PURE__ */ jsxs(Btn, { onClick: () => dispatch("lazarus-necromancer"), disabled: busy, children: [
+            /* @__PURE__ */ jsx(Send, { size: 14, className: "inline mr-1" }),
+            "Dispatch to Necromancer"
+          ] }),
+          /* @__PURE__ */ jsxs(Btn, { onClick: () => void verify(), disabled: busy || code.trim() === "", children: [
+            /* @__PURE__ */ jsx(ShieldCheck, { size: 14, className: "inline mr-1" }),
+            "Verify live on Lazarus Studio"
+          ] }),
+          busy && /* @__PURE__ */ jsx(Btn, { onClick: () => abortRef.current?.abort(), children: "Cancel" }),
+          link !== void 0 && /* @__PURE__ */ jsx("a", { href: link, target: "_blank", rel: "noopener noreferrer", className: "text-xs underline", children: "Open in Lazarus Studio" })
+        ] }),
+        busy && step !== null && /* @__PURE__ */ jsxs("p", { className: "text-xs text-muted mt-3", role: "status", children: [
+          /* @__PURE__ */ jsx(Activity, { size: 12, className: "inline mr-1" }),
+          STEP_LABEL[step],
+          "..."
+        ] }),
+        verifyError !== "" && /* @__PURE__ */ jsx("p", { className: "text-xs mt-3", role: "alert", style: { color: "#ef4444" }, children: verifyError }),
+        report !== null && /* @__PURE__ */ jsx(VerifyResult, { report })
+      ] }),
+      /* @__PURE__ */ jsxs("div", { className: "grid gap-3.5 grid-cols-[repeat(auto-fit,minmax(320px,1fr))]", children: [
+        /* @__PURE__ */ jsxs(Card, { children: [
+          /* @__PURE__ */ jsx(CardTitle, { children: "Crew roster" }),
+          /* @__PURE__ */ jsx("ul", { className: "text-sm space-y-2 mb-4", children: AGENTS.map((a) => /* @__PURE__ */ jsxs("li", { children: [
+            /* @__PURE__ */ jsx(Badge, { children: a.name }),
+            " ",
+            /* @__PURE__ */ jsx("span", { className: "text-muted", children: a.role })
+          ] }, a.name)) }),
+          /* @__PURE__ */ jsx(CardTitle, { children: "Skills" }),
+          /* @__PURE__ */ jsx("ul", { className: "text-sm space-y-2", children: SKILLS.map((s) => /* @__PURE__ */ jsxs("li", { children: [
+            /* @__PURE__ */ jsx(Badge, { children: s.name }),
+            " ",
+            /* @__PURE__ */ jsxs("span", { className: "text-muted", children: [
+              "triggers: ",
+              s.triggers
+            ] })
+          ] }, s.name)) })
+        ] }),
+        /* @__PURE__ */ jsxs(Card, { children: [
+          /* @__PURE__ */ jsxs(CardTitle, { children: [
+            /* @__PURE__ */ jsx(CalendarClock, { size: 16, className: "inline mr-2" }),
+            "Nightly legacy audit"
+          ] }),
+          cron.state === "error" ? /* @__PURE__ */ jsx(EmptyState, { title: "Cron list unavailable", description: cron.error }) : /* @__PURE__ */ jsxs("div", { className: "text-sm space-y-2 mb-4", children: [
+            /* @__PURE__ */ jsxs("div", { children: [
+              /* @__PURE__ */ jsx(Badge, { children: CRON_NAME }),
+              " ",
+              /* @__PURE__ */ jsx(Badge, { children: cron.state === "ok" ? cron.value.schedule : CRON_EXPR }),
+              " ",
+              /* @__PURE__ */ jsx(Badge, { children: cron.state === "ok" && cron.value.found && !cron.value.paused ? "active" : "paused" })
+            ] }),
+            /* @__PURE__ */ jsxs("p", { className: "text-muted", children: [
+              "Weekdays at 03:00, run by lazarus-archaeologist. Read-only: it reports risky files and never changes code. It ships paused; resume it in Crew's cron list once the settings below are right.",
+              cron.state === "ok" && cron.value.nextRun ? ` Next run: ${cron.value.nextRun}.` : ""
+            ] })
+          ] }),
+          /* @__PURE__ */ jsx(CardTitle, { children: "Settings" }),
+          /* @__PURE__ */ jsxs("div", { className: "space-y-2 text-sm", children: [
+            /* @__PURE__ */ jsxs("label", { className: "block", children: [
+              /* @__PURE__ */ jsx("span", { className: "text-muted text-xs", children: "Lazarus Studio URL" }),
+              /* @__PURE__ */ jsx(Input, { value: draft.lazarusStudioUrl, onChange: (e) => setDraft({ ...draft, lazarusStudioUrl: e.target.value }), "aria-label": "Lazarus Studio URL" })
+            ] }),
+            /* @__PURE__ */ jsxs("label", { className: "block", children: [
+              /* @__PURE__ */ jsx("span", { className: "text-muted text-xs", children: "Target legacy folder" }),
+              /* @__PURE__ */ jsx(Input, { value: draft.targetLegacyDir, onChange: (e) => setDraft({ ...draft, targetLegacyDir: e.target.value }), "aria-label": "Target legacy folder" })
+            ] }),
+            /* @__PURE__ */ jsxs("div", { className: "flex gap-2 items-center", children: [
+              /* @__PURE__ */ jsx(Btn, { onClick: () => void saveConfig(), children: "Save settings" }),
+              configNote !== "" && /* @__PURE__ */ jsx("span", { className: "text-xs text-muted", children: configNote })
+            ] })
+          ] })
+        ] })
+      ] })
+    ] })
+  ] });
+}
+function VerifyResult({ report }) {
+  const m = report.mutation;
+  const tc = report.typecheck;
+  return /* @__PURE__ */ jsxs("div", { className: "mt-4 text-sm space-y-2", role: "status", children: [
+    /* @__PURE__ */ jsxs("div", { className: "flex flex-wrap gap-2", children: [
+      /* @__PURE__ */ jsx(Badge, { children: report.success ? "100% PARITY PROVEN (exact Object.is)" : "PARITY NOT PROVEN" }),
+      /* @__PURE__ */ jsxs(Badge, { children: [
+        report.fuzzRuns,
+        " fuzz runs · ",
+        report.attempts,
+        " attempt",
+        report.attempts === 1 ? "" : "s"
+      ] }),
+      /* @__PURE__ */ jsx(Badge, { children: m.ran ? `${m.killed}/${m.total} mutants killed (${m.killRatePercent}%)` : "mutation audit not run" }),
+      /* @__PURE__ */ jsx(Badge, { children: tc === void 0 ? "tsc --strict: not reported" : `tsc --strict: ${tc.errorCount} error${tc.errorCount === 1 ? "" : "s"}` })
+    ] }),
+    report.counterexample !== void 0 && /* @__PURE__ */ jsxs("p", { style: { color: "#ef4444" }, children: [
+      "Counterexample: ",
+      report.counterexample
+    ] }),
+    m.ran && !m.baselineVerified && /* @__PURE__ */ jsx("p", { style: { color: "#ef4444" }, children: "Audit baseline not verified: the unmutated code already differed, so no mutant was judged." }),
+    m.ran && m.survived > 0 && /* @__PURE__ */ jsxs("p", { className: "text-muted", children: [
+      m.survived,
+      " mutant(s) survived: each one is a finding to explain or a reason to widen the fuzz schema."
+    ] }),
+    !m.ran && /* @__PURE__ */ jsx("p", { className: "text-muted", children: m.reason }),
+    /* @__PURE__ */ jsxs("p", { className: "text-muted text-xs", children: [
+      "Schema: ",
+      JSON.stringify(report.schema)
+    ] }),
+    report.modernCode !== "" && /* @__PURE__ */ jsx("pre", { className: "text-xs font-mono overflow-auto max-h-64 rounded-md border border-border p-3", children: report.modernCode })
+  ] });
+}
+export {
+  LazarusCrewPage as default
+};
