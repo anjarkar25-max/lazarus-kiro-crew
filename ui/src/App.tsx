@@ -6,10 +6,17 @@ import {
   DEFAULT_STUDIO_URL,
   StudioError,
   checkStudio,
+  compareNaive,
   normalizeStudioUrl,
   studioLabLink,
+  testTamper,
+  verifyCertificate,
   verifySpecimen,
+  type CertificateVerdict,
+  type FlatSchema,
+  type NaiveComparison,
   type StudioHealth,
+  type TamperTest,
   type VerifyReport,
   type VerifyStep,
 } from "./lazarus-client.js";
@@ -67,6 +74,14 @@ function readCron(data: unknown): CronView {
 
 type Load<T> = { readonly state: "loading" } | { readonly state: "ok"; readonly value: T } | { readonly state: "error"; readonly error: string };
 
+/** A follow-up check that runs after a verification: it can be skipped (with a reason) or fail without hiding the parity result. */
+type Extra<T> =
+  | { readonly state: "idle" }
+  | { readonly state: "running" }
+  | { readonly state: "ok"; readonly value: T }
+  | { readonly state: "skipped"; readonly reason: string }
+  | { readonly state: "error"; readonly error: string };
+const IDLE = { state: "idle" } as const;
 const STEP_LABEL: Record<VerifyStep, string> = { scan: "Scanning (POST /api/scan)", resurrect: "Resurrecting + fuzzing (POST /api/resurrect)", audit: "Mutation audit (POST /api/mutation-audit)", done: "Done" };
 
 export default function LazarusCrewPage() {
@@ -87,9 +102,14 @@ export default function LazarusCrewPage() {
   const [name, setName] = useState<string>(SPECIMENS[0]?.name ?? "");
   const [code, setCode] = useState<string>(SPECIMENS[0]?.code ?? "");
   const [step, setStep] = useState<VerifyStep | null>(null);
+  const [schema, setSchema] = useState<FlatSchema | undefined>(SPECIMENS[0]?.schema);
   const [report, setReport] = useState<VerifyReport | null>(null);
   const [verifyError, setVerifyError] = useState<string>("");
+  const [naive, setNaive] = useState<Extra<NaiveComparison>>(IDLE);
+  const [cert, setCert] = useState<Extra<CertificateVerdict>>(IDLE);
+  const [tamper, setTamper] = useState<Extra<TamperTest>>(IDLE);
   const abortRef = useRef<AbortController | null>(null);
+  const extrasRef = useRef<AbortController | null>(null);
 
   useAppEvents("notification", () => setNotifications((n) => n + 1));
   useAppEvents("slots", () => setSessionEvents((n) => n + 1));
@@ -133,6 +153,7 @@ export default function LazarusCrewPage() {
       live = false;
       healthSeq.current++;
       abortRef.current?.abort();
+      extrasRef.current?.abort();
     };
   }, [refreshHealth]);
 
@@ -167,8 +188,58 @@ export default function LazarusCrewPage() {
     if (!s) return;
     setName(s.name);
     setCode(s.code);
+    setSchema(s.schema);
+    resetResults();
+  }
+  function resetResults(): void {
+    extrasRef.current?.abort();
     setReport(null);
     setVerifyError("");
+    setNaive(IDLE);
+    setCert(IDLE);
+    setTamper(IDLE);
+  }
+  /** Naive AI trap and Ed25519 verification: separate Studio calls that follow a successful verification. */
+  async function runExtras(r: VerifyReport, url: string): Promise<void> {
+    extrasRef.current?.abort();
+    const ctl = new AbortController();
+    extrasRef.current = ctl;
+    const specimen = { name, code, ...(schema !== undefined ? { schema } : {}) };
+    const live = (): boolean => !ctl.signal.aborted;
+    if (r.asyncCallback === true) setNaive({ state: "skipped", reason: "Error-first callback specimen: the Naive AI comparison covers synchronous specimens." });
+    else {
+      setNaive({ state: "running" });
+      try {
+        const value = await compareNaive(url, specimen, { signal: ctl.signal });
+        if (live()) setNaive({ state: "ok", value });
+      } catch (err: unknown) {
+        if (live()) setNaive({ state: "error", error: errorText(err) });
+      }
+    }
+    if (r.certificate === undefined) {
+      if (live()) setCert({ state: "skipped", reason: "This Studio sent no Ed25519 signature (it predates Lazarus V13), so the certificate cannot be verified." });
+      return;
+    }
+    if (live()) setCert({ state: "running" });
+    try {
+      const value = await verifyCertificate(url, { signature: r.certificate, resurrectedCode: r.modernCode, legacyCode: code }, { signal: ctl.signal });
+      if (live()) setCert({ state: "ok", value });
+    } catch (err: unknown) {
+      if (live()) setCert({ state: "error", error: errorText(err) });
+    }
+  }
+  async function runTamper(): Promise<void> {
+    if (report === null || report.certificate === undefined) return;
+    const ctl = new AbortController();
+    extrasRef.current?.abort();
+    extrasRef.current = ctl;
+    setTamper({ state: "running" });
+    try {
+      const value = await testTamper(config.lazarusStudioUrl, report.certificate, report.modernCode, { signal: ctl.signal });
+      if (!ctl.signal.aborted) setTamper({ state: "ok", value });
+    } catch (err: unknown) {
+      if (!ctl.signal.aborted) setTamper({ state: "error", error: errorText(err) });
+    }
   }
 
   function dispatch(agent: "lazarus-archaeologist" | "lazarus-necromancer"): void {
@@ -187,13 +258,13 @@ export default function LazarusCrewPage() {
     abortRef.current?.abort();
     const ctl = new AbortController();
     abortRef.current = ctl;
-    setReport(null);
-    setVerifyError("");
+    resetResults();
     try {
-      const r = await verifySpecimen(config.lazarusStudioUrl, { name, code }, { signal: ctl.signal, onStep: setStep });
+      const r = await verifySpecimen(config.lazarusStudioUrl, { name, code, ...(schema !== undefined ? { schema } : {}) }, { signal: ctl.signal, onStep: setStep });
       if (ctl.signal.aborted) return;
       setReport(r);
       notify(r.success ? `Parity proven for ${r.name}` : `Parity NOT proven for ${r.name}`);
+      if (r.success) void runExtras(r, config.lazarusStudioUrl);
     } catch (err: unknown) {
       if (ctl.signal.aborted && !(err instanceof StudioError && err.kind === "timeout")) return;
       setVerifyError(errorText(err));
@@ -252,7 +323,8 @@ export default function LazarusCrewPage() {
             value={code}
             onChange={(e) => {
               setCode(e.target.value);
-              setReport(null);
+              setSchema(undefined);
+              resetResults();
             }}
             spellCheck={false}
             rows={6}
@@ -291,7 +363,7 @@ export default function LazarusCrewPage() {
               {verifyError}
             </p>
           )}
-          {report !== null && <VerifyResult report={report} />}
+          {report !== null && <VerifyResult report={report} naive={naive} cert={cert} tamper={tamper} onTamper={() => void runTamper()} />}
         </Card>
 
         <div className="grid gap-3.5 grid-cols-[repeat(auto-fit,minmax(320px,1fr))]">
@@ -355,7 +427,91 @@ export default function LazarusCrewPage() {
   );
 }
 
-function VerifyResult({ report }: { report: VerifyReport }) {
+const RED = { color: "#ef4444" } as const;
+const GREEN = { color: "#10b981" } as const;
+const DOT = "\u00b7";
+/** The Studio's own wording for a Naive AI counterexample, as text only. */
+function NaiveTrap({ naive }: { naive: Extra<NaiveComparison> }) {
+  if (naive.state === "idle") return null;
+  if (naive.state === "running") return <p className="text-xs text-muted">Naive AI trap (POST /api/compare-naive)...</p>;
+  if (naive.state === "skipped") return <p className="text-muted text-xs">{naive.reason}</p>;
+  if (naive.state === "error") return <p className="text-xs" style={RED}>Naive AI comparison unavailable: {naive.error}</p>;
+  const n = naive.value;
+  return (
+    <div className="text-xs space-y-1" data-testid="naive-trap">
+      <div className="flex flex-wrap gap-2">
+        <Badge>{n.trap ? "NAIVE AI TRAP CAUGHT" : "No trap over the fuzzed domain"}</Badge>
+        <Badge>{n.totalRuns} exact Object.is runs</Badge>
+        {n.rewrites.map((w) => (
+          <Badge key={w.rule} title={w.why}>
+            {w.rule}
+          </Badge>
+        ))}
+      </div>
+      {n.trap ? (
+        <div style={RED}>
+          <div>Counterexample: {n.counterexample.input}</div>
+          <div>
+            Legacy: {n.counterexample.legacyOutput} {DOT} Naive AI: {n.counterexample.naiveOutput} {DOT} Lazarus keeps the legacy result
+          </div>
+          {n.counterexample.reason !== "" && <div>{n.counterexample.reason}</div>}
+        </div>
+      ) : (
+        <p className="text-muted">{n.note}</p>
+      )}
+    </div>
+  );
+}
+function Signature({ report, cert, tamper, onTamper }: { report: VerifyReport; cert: Extra<CertificateVerdict>; tamper: Extra<TamperTest>; onTamper: () => void }) {
+  if (cert.state === "idle") return null;
+  const signed = report.certificate !== undefined;
+  return (
+    <div className="text-xs space-y-1" data-testid="signature">
+      {cert.state === "running" && <p className="text-muted">Ed25519 certificate verification (POST /api/verify-certificate)...</p>}
+      {cert.state === "skipped" && <p className="text-muted">UNSIGNED: {cert.reason}</p>}
+      {cert.state === "error" && (
+        <p style={RED}>Certificate verification unavailable: {cert.error}</p>
+      )}
+      {cert.state === "ok" && (
+        <div className="flex flex-wrap gap-2 items-center">
+          <Badge title={cert.value.reason}>{cert.value.valid ? `Ed25519 Signed ${DOT} VERIFIED` : "TAMPER DETECTED (Digest / Signature Mismatch)"}</Badge>
+          <Badge>key {cert.value.keyId}</Badge>
+        </div>
+      )}
+      {signed && cert.state !== "running" && cert.state !== "skipped" && (
+        <div className="flex flex-wrap gap-2 items-center">
+          <Btn onClick={onTamper} disabled={tamper.state === "running"}>
+            Test 1-Byte Tamper
+          </Btn>
+          {tamper.state === "running" && <span className="text-muted">Verifying the intact and the tampered copy...</span>}
+          {tamper.state === "error" && <span style={RED}>Tamper test unavailable: {tamper.error}</span>}
+          {tamper.state === "ok" && (
+            <span style={tamper.value.detected ? GREEN : RED}>
+              {tamper.value.detected
+                ? `Intact copy VERIFIED ${DOT} one changed character: TAMPER DETECTED (expected ${tamper.value.tampered.expectedDigest.slice(0, 12)}, got ${tamper.value.tampered.actualDigest.slice(0, 12)})`
+                : tamper.value.intact.valid
+                  ? "The tampered copy was NOT rejected by the Studio."
+                  : "The intact copy did not verify, so the tamper test proves nothing."}
+            </span>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+function VerifyResult({
+  report,
+  naive,
+  cert,
+  tamper,
+  onTamper,
+}: {
+  report: VerifyReport;
+  naive: Extra<NaiveComparison>;
+  cert: Extra<CertificateVerdict>;
+  tamper: Extra<TamperTest>;
+  onTamper: () => void;
+}) {
   const m = report.mutation;
   const tc = report.typecheck;
   return (
@@ -372,6 +528,8 @@ function VerifyResult({ report }: { report: VerifyReport }) {
       {m.ran && !m.baselineVerified && <p style={{ color: "#ef4444" }}>Audit baseline not verified: the unmutated code already differed, so no mutant was judged.</p>}
       {m.ran && m.survived > 0 && <p className="text-muted">{m.survived} mutant(s) survived: each one is a finding to explain or a reason to widen the fuzz schema.</p>}
       {!m.ran && <p className="text-muted">{m.reason}</p>}
+      <NaiveTrap naive={naive} />
+      <Signature report={report} cert={cert} tamper={tamper} onTamper={onTamper} />
       <p className="text-muted text-xs">Schema: {JSON.stringify(report.schema)}</p>
       {report.modernCode !== "" && <pre className="text-xs font-mono overflow-auto max-h-64 rounded-md border border-border p-3">{report.modernCode}</pre>}
     </div>

@@ -14,7 +14,7 @@ class StudioError extends Error {
   status;
 }
 const DEFAULT_STUDIO_URL = "https://lazarus-yf0a.onrender.com";
-const TIMEOUTS = { health: 5e3, scan: 1e4, resurrect: 6e4, audit: 45e3 };
+const TIMEOUTS = { health: 5e3, scan: 1e4, resurrect: 6e4, audit: 45e3, naive: 45e3, certificate: 1e4 };
 const MAX_SPECIMEN_CHARS = 64e3;
 const MAX_LINK_CHARS = 4096;
 function normalizeStudioUrl(raw) {
@@ -171,7 +171,7 @@ async function verifySpecimen(rawUrl, specimen, opts = {}) {
   const scan = await postJson(base, "/api/scan", { legacyCode: code }, TIMEOUTS.scan, "Scan", opts);
   if (!isRecord$1(scan)) throw new StudioError("protocol", "Scan: unexpected answer");
   if (scan["parsed"] !== true) throw new StudioError("invalid-input", `The snippet does not parse: ${typeof scan["parseError"] === "string" ? scan["parseError"] : "syntax error"}`);
-  const rawSchema = scan["schema"];
+  const rawSchema = specimen.schema ?? scan["schema"];
   const schema = isFlatSchema(rawSchema) ? rawSchema : isRecord$1(rawSchema) && Object.values(rawSchema).every(isFlatSchema) ? rawSchema : void 0;
   if (schema === void 0 || Object.keys(schema).length === 0) throw new StudioError("invalid-input", "Scan: Lazarus found no function or input to fuzz in this snippet.");
   const name = specimen.name.trim() !== "" ? specimen.name.trim() : typeof scan["functionName"] === "string" ? scan["functionName"] : "specimen";
@@ -191,9 +191,13 @@ async function verifySpecimen(rawUrl, specimen, opts = {}) {
   const success = result["success"] === true;
   const modernCode = typeof result["modernCode"] === "string" ? result["modernCode"] : "";
   const typecheck = summarizeTypecheck(result["typecheck"]);
+  const signature = isRecord$1(result["certificate"]) ? readSignature(result["certificate"]["signature"]) : void 0;
+  const asyncCallback = isRecord$1(result["asyncCallback"]);
   let mutation;
   if (!success) {
     mutation = { ran: false, reason: "Parity was not proven, so there is no verified code to attack." };
+  } else if (asyncCallback) {
+    mutation = { ran: false, reason: "Error-first callback specimen: the mutation audit covers synchronous specimens." };
   } else if (!isFlatSchema(schema)) {
     mutation = { ran: false, reason: "Multi-export module: run the audit per function in the Studio." };
   } else if (Object.keys(schema).length > 16) {
@@ -226,8 +230,70 @@ async function verifySpecimen(rawUrl, specimen, opts = {}) {
     ...counterexample !== void 0 ? { counterexample } : {},
     ...typecheck !== void 0 ? { typecheck } : {},
     mutation,
-    modernCode
+    modernCode,
+    ...signature !== void 0 ? { certificate: signature } : {},
+    ...asyncCallback ? { asyncCallback: true } : {}
   };
+}
+const str = (v, fallback = "") => typeof v === "string" ? v : fallback;
+function readRewrites(v) {
+  if (!Array.isArray(v)) return [];
+  return v.flatMap((r) => isRecord$1(r) && typeof r["rule"] === "string" ? [{ rule: r["rule"], why: str(r["why"]), before: str(r["before"]), after: str(r["after"]) }] : []);
+}
+async function compareNaive(rawUrl, specimen, opts = {}) {
+  const base = normalizeStudioUrl(rawUrl);
+  if (specimen.code.trim() === "") throw new StudioError("invalid-input", "Paste a legacy snippet or pick a built-in specimen first.");
+  if (specimen.code.length > MAX_SPECIMEN_CHARS) throw new StudioError("invalid-input", `The snippet is ${specimen.code.length} characters; the Studio accepts at most ${MAX_SPECIMEN_CHARS}.`);
+  const body = { legacyCode: specimen.code, seed: 1337, ...specimen.schema !== void 0 ? { schema: specimen.schema } : {} };
+  const data = await postJson(base, "/api/compare-naive", body, TIMEOUTS.naive, "Naive AI comparison", opts);
+  if (!isRecord$1(data) || typeof data["passed"] !== "boolean") throw new StudioError("protocol", "Naive AI comparison: unexpected answer");
+  const common = { naiveCode: str(data["naiveCode"]), rewrites: readRewrites(data["rewrites"]), totalRuns: typeof data["totalRuns"] === "number" ? data["totalRuns"] : 0 };
+  const cx = data["counterexample"];
+  if (!data["passed"] && isRecord$1(cx)) {
+    return { trap: true, ...common, counterexample: { input: str(cx["input"], "unknown input"), legacyOutput: str(cx["legacyOutput"], "unknown"), naiveOutput: str(cx["naiveOutput"], "unknown"), reason: str(cx["reason"]) } };
+  }
+  if (!data["passed"]) throw new StudioError("protocol", "Naive AI comparison: the Studio reported a divergence without a counterexample");
+  return { trap: false, ...common, note: str(data["note"], "The naive rewrite matched the legacy code over the fuzzed domain.") };
+}
+function readSignature(v) {
+  if (!isRecord$1(v) || !isRecord$1(v["payload"])) return void 0;
+  const { signatureB64, publicKeyPem, keyId } = v;
+  if (typeof signatureB64 !== "string" || signatureB64 === "" || typeof publicKeyPem !== "string" || publicKeyPem === "" || typeof keyId !== "string") return void 0;
+  return { payload: v["payload"], signatureB64, publicKeyPem, keyId };
+}
+async function verifyCertificate(rawUrl, input, opts = {}) {
+  const base = normalizeStudioUrl(rawUrl);
+  const { signature } = input;
+  if (input.resurrectedCode.length > MAX_SPECIMEN_CHARS) throw new StudioError("invalid-input", `The code is ${input.resurrectedCode.length} characters; the Studio accepts at most ${MAX_SPECIMEN_CHARS}.`);
+  const body = {
+    payload: signature.payload,
+    signatureB64: signature.signatureB64,
+    publicKeyPem: signature.publicKeyPem,
+    resurrectedCode: input.resurrectedCode,
+    ...input.legacyCode !== void 0 ? { legacyCode: input.legacyCode } : {}
+  };
+  const data = await postJson(base, "/api/verify-certificate", body, TIMEOUTS.certificate, "Certificate verification", opts);
+  if (!isRecord$1(data) || typeof data["valid"] !== "boolean") throw new StudioError("protocol", "Certificate verification: unexpected answer");
+  return {
+    valid: data["valid"],
+    reason: str(data["reason"]),
+    expectedDigest: str(data["expectedDigest"]),
+    actualDigest: str(data["actualDigest"]),
+    keyId: str(data["keyId"]),
+    ...typeof data["trustedKey"] === "boolean" ? { trustedKey: data["trustedKey"] } : {}
+  };
+}
+function flipOneChar(code) {
+  const i = code.search(/[A-Za-z0-9]/);
+  if (i < 0) return code === "" ? " " : `${code.slice(0, 1) === "x" ? "y" : "x"}${code.slice(1)}`;
+  const ch = code.charAt(i);
+  const next = ch === "z" ? "a" : ch === "Z" ? "A" : ch === "9" ? "0" : String.fromCharCode(ch.charCodeAt(0) + 1);
+  return code.slice(0, i) + next + code.slice(i + 1);
+}
+async function testTamper(rawUrl, signature, resurrectedCode, opts = {}) {
+  const intact = await verifyCertificate(rawUrl, { signature, resurrectedCode }, opts);
+  const tampered = await verifyCertificate(rawUrl, { signature, resurrectedCode: flipOneChar(resurrectedCode) }, opts);
+  return { intact, tampered, detected: intact.valid && !tampered.valid };
 }
 function studioLabLink(rawUrl, specimen) {
   let base;
@@ -258,6 +324,14 @@ const SPECIMENS = [
     name: "legacy-int-halve",
     code: "var half = (n / 2) | 0; half;",
     note: "ES5 integer halving: (n / 2) | 0 truncates toward zero and maps -0 to 0."
+  },
+  {
+    id: "legacyReadConfigCb",
+    label: "legacyReadConfigCb",
+    name: "legacyReadConfigCb",
+    code: 'function parsePort(raw, cb) {\n  var text = String(raw).trim();\n  if (text.indexOf("port=") === 0) text = text.slice(5);\n  var port = parseInt(text, 10);\n  if (isNaN(port)) return cb(new TypeError("Port must be a number: " + JSON.stringify(raw)));\n  if (port < 1 || port > 65535) return cb(new RangeError("Port out of range: " + port));\n  cb(null, port);\n}\n\nfunction legacyReadConfigCb(text, cb) {\n  if (typeof text !== "string") return cb(new TypeError("Config must be a string"));\n  parsePort(text, function (err, port) {\n    if (err) return cb(err);\n    var config = { port: port, secure: port === 443 || port === 8443, source: "legacy-ini" };\n    setTimeout(function () {\n      cb(null, config);\n    }, 0);\n  });\n}\n\nmodule.exports = legacyReadConfigCb;',
+    schema: { text: "string" },
+    note: "Node.js error-first callback (cb(err, config)) becomes async/await; both the resolved and the rejected settlements are fuzzed. The mutation audit and the Naive AI trap apply to synchronous specimens only."
   }
 ];
 const APP = "lazarus-crew";
@@ -292,6 +366,7 @@ function readCron(data) {
   const next = job["next_run"] ?? job["nextRun"];
   return { found: true, paused, schedule: typeof job["cron_expr"] === "string" ? job["cron_expr"] : CRON_EXPR, ...typeof next === "string" ? { nextRun: next } : {} };
 }
+const IDLE = { state: "idle" };
 const STEP_LABEL = { scan: "Scanning (POST /api/scan)", resurrect: "Resurrecting + fuzzing (POST /api/resurrect)", audit: "Mutation audit (POST /api/mutation-audit)", done: "Done" };
 function LazarusCrewPage() {
   const api = useAppApi();
@@ -309,9 +384,14 @@ function LazarusCrewPage() {
   const [name, setName] = useState(SPECIMENS[0]?.name ?? "");
   const [code, setCode] = useState(SPECIMENS[0]?.code ?? "");
   const [step, setStep] = useState(null);
+  const [schema, setSchema] = useState(SPECIMENS[0]?.schema);
   const [report, setReport] = useState(null);
   const [verifyError, setVerifyError] = useState("");
+  const [naive, setNaive] = useState(IDLE);
+  const [cert, setCert] = useState(IDLE);
+  const [tamper, setTamper] = useState(IDLE);
   const abortRef = useRef(null);
+  const extrasRef = useRef(null);
   useAppEvents("notification", () => setNotifications((n) => n + 1));
   useAppEvents("slots", () => setSessionEvents((n) => n + 1));
   const apiRef = useRef(api);
@@ -349,6 +429,7 @@ function LazarusCrewPage() {
       live = false;
       healthSeq.current++;
       abortRef.current?.abort();
+      extrasRef.current?.abort();
     };
   }, [refreshHealth]);
   async function saveConfig() {
@@ -381,8 +462,57 @@ function LazarusCrewPage() {
     if (!s) return;
     setName(s.name);
     setCode(s.code);
+    setSchema(s.schema);
+    resetResults();
+  }
+  function resetResults() {
+    extrasRef.current?.abort();
     setReport(null);
     setVerifyError("");
+    setNaive(IDLE);
+    setCert(IDLE);
+    setTamper(IDLE);
+  }
+  async function runExtras(r, url) {
+    extrasRef.current?.abort();
+    const ctl = new AbortController();
+    extrasRef.current = ctl;
+    const specimen = { name, code, ...schema !== void 0 ? { schema } : {} };
+    const live = () => !ctl.signal.aborted;
+    if (r.asyncCallback === true) setNaive({ state: "skipped", reason: "Error-first callback specimen: the Naive AI comparison covers synchronous specimens." });
+    else {
+      setNaive({ state: "running" });
+      try {
+        const value = await compareNaive(url, specimen, { signal: ctl.signal });
+        if (live()) setNaive({ state: "ok", value });
+      } catch (err) {
+        if (live()) setNaive({ state: "error", error: errorText(err) });
+      }
+    }
+    if (r.certificate === void 0) {
+      if (live()) setCert({ state: "skipped", reason: "This Studio sent no Ed25519 signature (it predates Lazarus V13), so the certificate cannot be verified." });
+      return;
+    }
+    if (live()) setCert({ state: "running" });
+    try {
+      const value = await verifyCertificate(url, { signature: r.certificate, resurrectedCode: r.modernCode, legacyCode: code }, { signal: ctl.signal });
+      if (live()) setCert({ state: "ok", value });
+    } catch (err) {
+      if (live()) setCert({ state: "error", error: errorText(err) });
+    }
+  }
+  async function runTamper() {
+    if (report === null || report.certificate === void 0) return;
+    const ctl = new AbortController();
+    extrasRef.current?.abort();
+    extrasRef.current = ctl;
+    setTamper({ state: "running" });
+    try {
+      const value = await testTamper(config.lazarusStudioUrl, report.certificate, report.modernCode, { signal: ctl.signal });
+      if (!ctl.signal.aborted) setTamper({ state: "ok", value });
+    } catch (err) {
+      if (!ctl.signal.aborted) setTamper({ state: "error", error: errorText(err) });
+    }
   }
   function dispatch(agent) {
     if (code.trim() === "") {
@@ -404,13 +534,13 @@ ${code}
     abortRef.current?.abort();
     const ctl = new AbortController();
     abortRef.current = ctl;
-    setReport(null);
-    setVerifyError("");
+    resetResults();
     try {
-      const r = await verifySpecimen(config.lazarusStudioUrl, { name, code }, { signal: ctl.signal, onStep: setStep });
+      const r = await verifySpecimen(config.lazarusStudioUrl, { name, code, ...schema !== void 0 ? { schema } : {} }, { signal: ctl.signal, onStep: setStep });
       if (ctl.signal.aborted) return;
       setReport(r);
       notify(r.success ? `Parity proven for ${r.name}` : `Parity NOT proven for ${r.name}`);
+      if (r.success) void runExtras(r, config.lazarusStudioUrl);
     } catch (err) {
       if (ctl.signal.aborted && !(err instanceof StudioError && err.kind === "timeout")) return;
       setVerifyError(errorText(err));
@@ -457,7 +587,8 @@ ${code}
             value: code,
             onChange: (e) => {
               setCode(e.target.value);
-              setReport(null);
+              setSchema(void 0);
+              resetResults();
             },
             spellCheck: false,
             rows: 6,
@@ -488,7 +619,7 @@ ${code}
           "..."
         ] }),
         verifyError !== "" && /* @__PURE__ */ jsx("p", { className: "text-xs mt-3", role: "alert", style: { color: "#ef4444" }, children: verifyError }),
-        report !== null && /* @__PURE__ */ jsx(VerifyResult, { report })
+        report !== null && /* @__PURE__ */ jsx(VerifyResult, { report, naive, cert, tamper, onTamper: () => void runTamper() })
       ] }),
       /* @__PURE__ */ jsxs("div", { className: "grid gap-3.5 grid-cols-[repeat(auto-fit,minmax(320px,1fr))]", children: [
         /* @__PURE__ */ jsxs(Card, { children: [
@@ -546,7 +677,85 @@ ${code}
     ] })
   ] });
 }
-function VerifyResult({ report }) {
+const RED = { color: "#ef4444" };
+const GREEN = { color: "#10b981" };
+const DOT = "·";
+function NaiveTrap({ naive }) {
+  if (naive.state === "idle") return null;
+  if (naive.state === "running") return /* @__PURE__ */ jsx("p", { className: "text-xs text-muted", children: "Naive AI trap (POST /api/compare-naive)..." });
+  if (naive.state === "skipped") return /* @__PURE__ */ jsx("p", { className: "text-muted text-xs", children: naive.reason });
+  if (naive.state === "error") return /* @__PURE__ */ jsxs("p", { className: "text-xs", style: RED, children: [
+    "Naive AI comparison unavailable: ",
+    naive.error
+  ] });
+  const n = naive.value;
+  return /* @__PURE__ */ jsxs("div", { className: "text-xs space-y-1", "data-testid": "naive-trap", children: [
+    /* @__PURE__ */ jsxs("div", { className: "flex flex-wrap gap-2", children: [
+      /* @__PURE__ */ jsx(Badge, { children: n.trap ? "NAIVE AI TRAP CAUGHT" : "No trap over the fuzzed domain" }),
+      /* @__PURE__ */ jsxs(Badge, { children: [
+        n.totalRuns,
+        " exact Object.is runs"
+      ] }),
+      n.rewrites.map((w) => /* @__PURE__ */ jsx(Badge, { title: w.why, children: w.rule }, w.rule))
+    ] }),
+    n.trap ? /* @__PURE__ */ jsxs("div", { style: RED, children: [
+      /* @__PURE__ */ jsxs("div", { children: [
+        "Counterexample: ",
+        n.counterexample.input
+      ] }),
+      /* @__PURE__ */ jsxs("div", { children: [
+        "Legacy: ",
+        n.counterexample.legacyOutput,
+        " ",
+        DOT,
+        " Naive AI: ",
+        n.counterexample.naiveOutput,
+        " ",
+        DOT,
+        " Lazarus keeps the legacy result"
+      ] }),
+      n.counterexample.reason !== "" && /* @__PURE__ */ jsx("div", { children: n.counterexample.reason })
+    ] }) : /* @__PURE__ */ jsx("p", { className: "text-muted", children: n.note })
+  ] });
+}
+function Signature({ report, cert, tamper, onTamper }) {
+  if (cert.state === "idle") return null;
+  const signed = report.certificate !== void 0;
+  return /* @__PURE__ */ jsxs("div", { className: "text-xs space-y-1", "data-testid": "signature", children: [
+    cert.state === "running" && /* @__PURE__ */ jsx("p", { className: "text-muted", children: "Ed25519 certificate verification (POST /api/verify-certificate)..." }),
+    cert.state === "skipped" && /* @__PURE__ */ jsxs("p", { className: "text-muted", children: [
+      "UNSIGNED: ",
+      cert.reason
+    ] }),
+    cert.state === "error" && /* @__PURE__ */ jsxs("p", { style: RED, children: [
+      "Certificate verification unavailable: ",
+      cert.error
+    ] }),
+    cert.state === "ok" && /* @__PURE__ */ jsxs("div", { className: "flex flex-wrap gap-2 items-center", children: [
+      /* @__PURE__ */ jsx(Badge, { title: cert.value.reason, children: cert.value.valid ? `Ed25519 Signed ${DOT} VERIFIED` : "TAMPER DETECTED (Digest / Signature Mismatch)" }),
+      /* @__PURE__ */ jsxs(Badge, { children: [
+        "key ",
+        cert.value.keyId
+      ] })
+    ] }),
+    signed && cert.state !== "running" && cert.state !== "skipped" && /* @__PURE__ */ jsxs("div", { className: "flex flex-wrap gap-2 items-center", children: [
+      /* @__PURE__ */ jsx(Btn, { onClick: onTamper, disabled: tamper.state === "running", children: "Test 1-Byte Tamper" }),
+      tamper.state === "running" && /* @__PURE__ */ jsx("span", { className: "text-muted", children: "Verifying the intact and the tampered copy..." }),
+      tamper.state === "error" && /* @__PURE__ */ jsxs("span", { style: RED, children: [
+        "Tamper test unavailable: ",
+        tamper.error
+      ] }),
+      tamper.state === "ok" && /* @__PURE__ */ jsx("span", { style: tamper.value.detected ? GREEN : RED, children: tamper.value.detected ? `Intact copy VERIFIED ${DOT} one changed character: TAMPER DETECTED (expected ${tamper.value.tampered.expectedDigest.slice(0, 12)}, got ${tamper.value.tampered.actualDigest.slice(0, 12)})` : tamper.value.intact.valid ? "The tampered copy was NOT rejected by the Studio." : "The intact copy did not verify, so the tamper test proves nothing." })
+    ] })
+  ] });
+}
+function VerifyResult({
+  report,
+  naive,
+  cert,
+  tamper,
+  onTamper
+}) {
   const m = report.mutation;
   const tc = report.typecheck;
   return /* @__PURE__ */ jsxs("div", { className: "mt-4 text-sm space-y-2", role: "status", children: [
@@ -572,6 +781,8 @@ function VerifyResult({ report }) {
       " mutant(s) survived: each one is a finding to explain or a reason to widen the fuzz schema."
     ] }),
     !m.ran && /* @__PURE__ */ jsx("p", { className: "text-muted", children: m.reason }),
+    /* @__PURE__ */ jsx(NaiveTrap, { naive }),
+    /* @__PURE__ */ jsx(Signature, { report, cert, tamper, onTamper }),
     /* @__PURE__ */ jsxs("p", { className: "text-muted text-xs", children: [
       "Schema: ",
       JSON.stringify(report.schema)

@@ -28,6 +28,9 @@ code disagree under exact `Object.is`. Report real outputs only. Never run legac
    never stub them.
 5. To see the schema Lazarus infers without running anything, call `POST <studio>/api/scan` with
    `{ "legacyCode": "<source>" }`.
+6. For a whole folder, run the static Legacy Risk Report first: `lazarus audit <dir>` (from a checkout:
+   `npm run audit -- <dir> [--json]`). It parses files with acorn, never executes them, and recommends the exact
+   `lazarus resurrect` command to run next.
 
 ## 2. Resurrect and verify (lazarus-necromancer)
 - **One file:** `npm run resurrect -- ./legacy/money.cjs --out ./resurrected-out`. Useful options:
@@ -42,6 +45,9 @@ code disagree under exact `Object.is`. Report real outputs only. Never run legac
   `{ "name", "files": { "path": "source" } }`.
 - **Exit codes:** `0` parity proven, `1` not resurrected, `2` bad usage. On `1`, report the counterexample exactly as
   printed: the inputs, the legacy outcome and the candidate outcome.
+- **Error-first callbacks:** a Node.js `cb(err, value)` function is converted to `async/await` and both settlements
+  (resolved and rejected) are fuzzed. The built-in specimen `legacyReadConfigCb` shows it. The mutation audit and
+  `POST /api/compare-naive` apply to synchronous specimens only, so say that they were skipped instead of reporting a score.
 - Speculative rules (`x | 0` to `Math.trunc(x) || 0`, prototype to class) are rolled back automatically when the
   fuzzer blames them. Explain which rules were kept and which were rolled back.
 

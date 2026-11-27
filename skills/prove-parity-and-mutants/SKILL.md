@@ -9,6 +9,8 @@ always: false
 A green fuzz run only matters if it would have caught a broken rewrite. Check parity exactly, run the mutation audit,
 gate on the compiler, and report numbers exactly as Lazarus returns them.
 
+For a whole folder, run the static risk report `lazarus audit <dir>` first: it lists the files whose rewrite is most
+likely to break parity (`| 0` truncation, prototypes, error-first callbacks) so you know where to look hardest.
 ## Exact parity invariants
 Lazarus compares outcomes with `Object.is` on tagged values (`-0`, `NaN`, `±Infinity` and `undefined` survive the
 sandbox boundary). A throw on one side only is a divergence. When both sides throw, the input counts as matching,
@@ -49,12 +51,24 @@ and the error type is not compared.
 
    Never hide a survivor. `totalMutants: 0` means nothing could be mutated. It does not mean 100%.
 
+## Naive AI trap and signed certificate (Lazarus V13)
+- `POST <studio>/api/compare-naive` with `{ "legacyCode": "<legacy source>", "seed": 1337 }` fuzzes a deterministic naive
+  (LLM-style) rewrite with the same exact `Object.is` fuzzer. A counterexample such as `-0`, or a value past 32 bits that
+  `| 0` wraps, is the trap. Report the input, both outputs and the reason as printed. `passed: true` means no trap over the
+  fuzzed domain. The comparison applies to synchronous specimens: for the error-first callback specimen
+  `legacyReadConfigCb` (converted to `async/await`), say it was skipped.
+- `POST /api/resurrect` returns `certificate.signature` (Ed25519: `payload`, `signatureB64`, `publicKeyPem`, `keyId`).
+  `POST <studio>/api/verify-certificate` with those fields and `resurrectedCode` returns
+  `{ valid, reason, expectedDigest, actualDigest, keyId }`. Report `VERIFIED` only when `valid` is `true`. A one-character
+  change to the code must return `valid: false` (`TAMPER DETECTED`). A Studio that sends no signature is `UNSIGNED`.
+  `lazarus verify <bundle.zip>` checks an exported `.zip` offline.
 ## tsc --strict gate and approval
 - Approve a PR export only when all three hold: parity is proven, Lazarus reports `tsc --strict: 0 errors`, and every
   mutant is killed or explained.
 - The Resurrection Certificate (from `POST /api/export-bundle`, or `SPEC.md` from the CLI) has the ID `LZ-` plus the
   first 12 hex characters of the SHA-256 digest. The digest covers the legacy source, with line endings normalized to
-  LF. It is not a signature.
+  LF. The ID itself is not a signature. Lazarus V13 adds a separate Ed25519 signature (see above); the key is a public
+  demo key unless the Studio sets its own, so it proves the bundle was not altered, not who signed it.
 
 ## Report
 Include these:

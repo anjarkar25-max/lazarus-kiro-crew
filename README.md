@@ -40,6 +40,18 @@ Kiro Crew Gateway ──loads──> app.json ──registers──> agents/ · 
 - `ui/vite.config.ts` builds one ESM file, `ui/dist/index.mjs`, with the host modules external. The bundle is
   committed because Kiro Crew loads it as is.
 
+### Local browser preview (dev only)
+```bash
+npm install            # react and react-dom are root devDependencies used only by the preview
+cd ui && npm install   # Vite and the type packages
+cd .. && npm run preview            # http://localhost:4173 -> https://lazarus-yf0a.onrender.com
+npm run preview -- --target http://localhost:3000 --port 4173
+```
+`scripts/preview.mjs` mounts the real `ui/src/App.tsx` in a Kiro Crew dark frame with a mock `@kirocrew/app-sdk`
+(`ui/preview/`). It proxies `/health` and `/api/*` (including the SSE stream) to the Studio, so the public Studio works
+without CORS headers. Click **Verify live on Lazarus Studio** to see the live resurrection, mutation audit, Naive AI trap
+(`POST /api/compare-naive`) and Ed25519 verification (`POST /api/verify-certificate`, plus **Test 1-Byte Tamper**).
+Nothing in `ui/preview/` or `scripts/` is imported by `ui/src` or included in `ui/dist/index.mjs`, and the app gains no dependency.
 ### Live verification and CORS
 **Verify live on Lazarus Studio** calls the configured Studio from the dashboard in the browser. The public Studio
 does not send CORS headers today, so the browser blocks those calls from the Crew dashboard's origin. The page detects

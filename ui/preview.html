@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Lazarus Crew | local preview (dev only)</title>
+  </head>
+  <body>
+    <!-- DEV-ONLY: served by scripts/preview.mjs. Not part of the installed app or of ui/dist/index.mjs. -->
+    <div class="kc-frame" id="root">
+      <header class="kc-top">
+        <b>KIRO CREW</b>
+        <span>local preview</span>
+        <span class="kc-preview-tag">mock <code>@kirocrew/app-sdk</code> &middot; Studio <code id="preview-target">...</code></span>
+      </header>
+      <nav class="kc-side" aria-label="Apps">
+        <h6>Apps</h6>
+        <div class="kc-item on">Lazarus Crew</div>
+      </nav>
+      <main class="kc-main" id="kc-page"></main>
+    </div>
+    <script type="module" src="/preview/main.js"></script>
+  </body>
+</html>

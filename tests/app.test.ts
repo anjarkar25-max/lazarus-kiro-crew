@@ -10,6 +10,11 @@ import {
   MAX_LINK_CHARS,
   StudioError,
   checkStudio,
+  compareNaive,
+  flipOneChar,
+  readSignature,
+  testTamper,
+  verifyCertificate,
   normalizeStudioUrl,
   readResurrectStream,
   studioLabLink,
@@ -474,7 +479,7 @@ describe("lazarus-client", () => {
   });
 
   it("builds the Studio's #specimen= lab link for the built-in specimens, capped at 4 KB", () => {
-    expect(SPECIMENS.map((s) => s.id)).toEqual(["stringHash32", "legacy-int-halve"]);
+    expect(SPECIMENS.map((s) => s.id)).toEqual(["stringHash32", "legacy-int-halve", "legacyReadConfigCb"]);
     for (const s of SPECIMENS) {
       const link = studioLabLink(DEFAULT_STUDIO_URL, s);
       expect(link?.startsWith("https://lazarus-yf0a.onrender.com/#specimen=")).toBe(true);
@@ -507,5 +512,184 @@ describe("repository", () => {
   it("has the crew-app-standards steering file", () => {
     const steering = readText(".kiro/steering/crew-app-standards.md");
     for (const s of ["app.json", "external", "ui/dist/index.mjs", "permissions.api"]) expect(steering).toContain(s);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Lazarus V13 sync: Naive AI trap, Ed25519 certificate verification, error-first callback specimen
+// ---------------------------------------------------------------------------
+const SIGNATURE = { payload: { legacySha256: "a".repeat(64), resurrectedSha256: "b".repeat(64), paritySummary: "exact Object.is parity, 100 fuzz runs, 2 attempts", mutantsKilled: null, tscStrictErrors: 0, issuedAt: "2026-01-01T00:00:00.000Z" }, signatureB64: "c2ln", publicKeyPem: "-----BEGIN PUBLIC KEY-----\nabc\n-----END PUBLIC KEY-----\n", keyId: "0e3366a1c87de918" };
+/** A Studio whose /api/verify-certificate accepts exactly one resurrected code, like the real one. */
+const verifyRoute = (goodCode: string) => (init: RequestInit | undefined): Response => {
+  const body = JSON.parse(String(init?.body)) as { resurrectedCode: string };
+  const valid = body.resurrectedCode === goodCode;
+  return json({ valid, reason: valid ? "Ed25519 signature and SHA-256 digest verified" : "Digest mismatch: the code differs from the signed SHA-256", expectedDigest: "e".repeat(64), actualDigest: valid ? "e".repeat(64) : "f".repeat(64), keyId: SIGNATURE.keyId, trustedKey: true });
+};
+describe("lazarus-client: POST /api/compare-naive (Naive AI trap)", () => {
+  const TRAP = {
+    naiveCode: "let half = Math.floor(n / 2);\nhalf;",
+    rewrites: [{ rule: "bitor0-floor", why: "Math.floor rounds toward -Infinity", before: "n / 2 | 0", after: "Math.floor(n / 2)" }],
+    passed: false,
+    totalRuns: 100,
+    schema: { n: "integer" },
+    counterexample: { input: "n = -3", inputs: { n: -3 }, legacyOutput: "-1", naiveOutput: "-2", reason: "Output mismatch: legacy=-1 vs modern=-2" },
+  };
+  it("maps a failed parity to a trap, and sends the legacy code, a seed and an optional schema", async () => {
+    const s = studio({ "/api/compare-naive": () => json(TRAP) });
+    const r = await compareNaive(BASE, { name: "h", code: "var half = (n / 2) | 0; half;", schema: { n: "integer" } }, { fetch: s.fetch });
+    expect(r).toMatchObject({ trap: true, totalRuns: 100, naiveCode: TRAP.naiveCode, counterexample: { input: "n = -3", legacyOutput: "-1", naiveOutput: "-2" } });
+    expect(r.rewrites).toEqual(TRAP.rewrites);
+    expect(s.calls).toEqual([{ url: `${BASE}/api/compare-naive`, body: { legacyCode: "var half = (n / 2) | 0; half;", seed: 1337, schema: { n: "integer" } } }]);
+  });
+  it("reports a -0 and a 32-bit overflow counterexample exactly as the Studio formats it", async () => {
+    const minusZero = { ...TRAP, counterexample: { ...TRAP.counterexample, input: "n = -0", legacyOutput: "+0", naiveOutput: "-0" } };
+    const overflow = { ...TRAP, counterexample: { ...TRAP.counterexample, input: 'text = "0000000000000000000000000000000000000000"', legacyOutput: "338917376", naiveOutput: "7.220840233776351e+59" } };
+    for (const [answer, out] of [[minusZero, "-0"], [overflow, "7.220840233776351e+59"]] as const) {
+      const r = await compareNaive(BASE, { name: "x", code: "var y = n | 0; y;" }, { fetch: studio({ "/api/compare-naive": () => json(answer) }).fetch });
+      expect(r.trap && r.counterexample.naiveOutput).toBe(out);
+    }
+  });
+  it("reports no trap when the naive rewrite matched, and omits the schema when none was given", async () => {
+    const s = studio({ "/api/compare-naive": () => json({ naiveCode: "x", rewrites: [], passed: true, totalRuns: 0, note: "No naive-trap pattern in this specimen" }) });
+    const r = await compareNaive(BASE, { name: "x", code: "var y = 1; y;" }, { fetch: s.fetch });
+    expect(r).toMatchObject({ trap: false, note: "No naive-trap pattern in this specimen", rewrites: [] });
+    expect(s.calls[0]?.body).toEqual({ legacyCode: "var y = 1; y;", seed: 1337 });
+  });
+  it.each([
+    ["an HTTP error with a message", () => json({ error: "A naive comparison is already running", code: "BUSY" }, 429), "http", "HTTP 429: A naive comparison is already running"],
+    ["an unexpected answer", () => json({ nope: true }), "protocol", "unexpected answer"],
+    ["a divergence without a counterexample", () => json({ passed: false, rewrites: [], naiveCode: "x" }), "protocol", "without a counterexample"],
+  ] as const)("fails cleanly on %s", async (_label, route, kind, text) => {
+    const err = await compareNaive(BASE, { name: "x", code: "var y = n | 0; y;" }, { fetch: studio({ "/api/compare-naive": route }).fetch }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(StudioError);
+    expect((err as StudioError).kind).toBe(kind);
+    expect((err as StudioError).message).toContain(text);
+  });
+  it("refuses an invalid URL or an empty snippet before any request", async () => {
+    const s = studio({});
+    await expect(compareNaive("http://lazarus.example", { name: "x", code: "1;" }, { fetch: s.fetch })).rejects.toBeInstanceOf(StudioError);
+    await expect(compareNaive(BASE, { name: "x", code: "  " }, { fetch: s.fetch })).rejects.toBeInstanceOf(StudioError);
+    expect(s.calls).toEqual([]);
+  });
+});
+describe("lazarus-client: POST /api/verify-certificate (Ed25519) and the 1-byte tamper test", () => {
+  const CODE = "const half = Math.trunc(n / 2) || 0;\nhalf;";
+  it("reads a signature block and rejects malformed ones", () => {
+    expect(readSignature(SIGNATURE)).toEqual(SIGNATURE);
+    for (const bad of [undefined, null, "x", {}, { ...SIGNATURE, payload: "p" }, { ...SIGNATURE, signatureB64: "" }, { ...SIGNATURE, publicKeyPem: 5 }, { ...SIGNATURE, keyId: undefined }]) expect(readSignature(bad), JSON.stringify(bad)).toBeUndefined();
+  });
+  it("posts the payload, signature, key and code, and returns the Studio's verdict", async () => {
+    const s = studio({ "/api/verify-certificate": verifyRoute(CODE) });
+    const ok = await verifyCertificate(BASE, { signature: SIGNATURE, resurrectedCode: CODE, legacyCode: "var h = 1;" }, { fetch: s.fetch });
+    expect(ok).toMatchObject({ valid: true, keyId: SIGNATURE.keyId, trustedKey: true });
+    expect(s.calls[0]).toEqual({ url: `${BASE}/api/verify-certificate`, body: { payload: SIGNATURE.payload, signatureB64: SIGNATURE.signatureB64, publicKeyPem: SIGNATURE.publicKeyPem, resurrectedCode: CODE, legacyCode: "var h = 1;" } });
+    const bad = await verifyCertificate(BASE, { signature: SIGNATURE, resurrectedCode: `${CODE} ` }, { fetch: s.fetch });
+    expect(bad).toMatchObject({ valid: false, reason: expect.stringContaining("Digest mismatch") });
+    expect(bad.expectedDigest).not.toBe(bad.actualDigest);
+    expect(s.calls[1]?.body).not.toHaveProperty("legacyCode");
+  });
+  it.each([
+    ["a 400 for a bad request", () => json({ error: "Invalid verification request: signatureB64: Too small" }, 400), "http", "HTTP 400"],
+    ["a non-JSON answer", () => new Response("<html>old studio</html>", { status: 404 }), "http", "HTTP 404"],
+    ["an unexpected answer", () => json({ ok: true }), "protocol", "unexpected answer"],
+  ] as const)("fails cleanly on %s", async (_label, route, kind, text) => {
+    const err = await verifyCertificate(BASE, { signature: SIGNATURE, resurrectedCode: CODE }, { fetch: studio({ "/api/verify-certificate": route }).fetch }).catch((e: unknown) => e);
+    expect((err as StudioError).kind).toBe(kind);
+    expect((err as StudioError).message).toContain(text);
+  });
+  it("flipOneChar changes exactly one character and keeps the length", () => {
+    for (const code of [CODE, "9", "z", "Z", "// only punctuation: ;;;", "x", "", "   "]) {
+      const flipped = flipOneChar(code);
+      expect(flipped, JSON.stringify(code)).not.toBe(code);
+      if (code !== "") {
+        expect(flipped.length).toBe(code.length);
+        let diff = 0;
+        for (let i = 0; i < code.length; i++) if (code[i] !== flipped[i]) diff++;
+        expect(diff).toBe(1);
+      }
+    }
+  });
+  it("testTamper: detected when the intact copy verifies and the changed copy is rejected", async () => {
+    const s = studio({ "/api/verify-certificate": verifyRoute(CODE) });
+    const t = await testTamper(BASE, SIGNATURE, CODE, { fetch: s.fetch });
+    expect(t.detected).toBe(true);
+    expect(t.intact.valid).toBe(true);
+    expect(t.tampered.valid).toBe(false);
+    const sent = s.calls.map((c) => (c.body as { resurrectedCode: string }).resurrectedCode);
+    expect(sent[0]).toBe(CODE);
+    expect(sent[1]).toBe(flipOneChar(CODE));
+  });
+  it("testTamper: not detected when a Studio accepts the changed copy, or when the intact copy fails", async () => {
+    const lax = studio({ "/api/verify-certificate": () => json({ valid: true, reason: "ok", expectedDigest: "a", actualDigest: "a", keyId: "k" }) });
+    expect((await testTamper(BASE, SIGNATURE, CODE, { fetch: lax.fetch })).detected).toBe(false);
+    const wrongCode = studio({ "/api/verify-certificate": verifyRoute("something else") });
+    expect((await testTamper(BASE, SIGNATURE, CODE, { fetch: wrongCode.fetch })).detected).toBe(false);
+  });
+});
+describe("lazarus-client: verifySpecimen with V13 results", () => {
+  it("keeps the exact request sequence and attaches the signature block when the Studio sent one", async () => {
+    const s = studio({
+      "/api/scan": () => json({ parsed: true, schema: { n: "integer" } }),
+      "/api/resurrect": () => sse([{ kind: "result", result: { ...RESULT, certificate: { id: "LZ-1", signature: SIGNATURE } } }]),
+      "/api/mutation-audit": () => json({ totalMutants: 2, killed: 2, survived: 0, killRatePercent: 100, baselineVerified: true }),
+    });
+    const r = await verifySpecimen(BASE, { name: "legacy-int-halve", code: "var half = (n / 2) | 0; half;" }, { fetch: s.fetch });
+    expect(r.certificate).toEqual(SIGNATURE);
+    expect(r.asyncCallback).toBeUndefined();
+    expect(s.calls.map((c) => c.url)).toEqual([`${BASE}/api/scan`, `${BASE}/api/resurrect`, `${BASE}/api/mutation-audit`]);
+  });
+  it("leaves certificate unset for a Studio that does not sign (older than V13)", async () => {
+    const s = studio({ "/api/scan": () => json({ parsed: true, schema: { n: "integer" } }), "/api/resurrect": () => sse([{ kind: "result", result: RESULT }]), "/api/mutation-audit": () => json({ totalMutants: 1, killed: 1, baselineVerified: true }) });
+    expect((await verifySpecimen(BASE, { name: "x", code: "var h = (n / 2) | 0; h;" }, { fetch: s.fetch })).certificate).toBeUndefined();
+  });
+  it("resurrects legacyReadConfigCb with its own schema and skips the synchronous-only mutation audit", async () => {
+    const specimen = SPECIMENS.find((x) => x.id === "legacyReadConfigCb");
+    expect(specimen).toBeDefined();
+    const s = studio({
+      "/api/scan": () => json({ parsed: true, schema: { text: "string", cb: "json" } }),
+      "/api/resurrect": () => sse([{ kind: "result", result: { ...RESULT, name: "legacyReadConfigCb", attempts: 1, asyncCallback: { entry: "legacyReadConfigCb", params: ["text"] }, certificate: { signature: SIGNATURE } } }]),
+    });
+    const r = await verifySpecimen(BASE, { name: specimen?.name ?? "", code: specimen?.code ?? "", ...(specimen?.schema !== undefined ? { schema: specimen.schema } : {}) }, { fetch: s.fetch });
+    expect(r).toMatchObject({ success: true, asyncCallback: true, schema: { text: "string" }, mutation: { ran: false } });
+    expect(r.mutation.ran === false && r.mutation.reason).toContain("Error-first callback");
+    expect(s.calls.some((c) => c.url.endsWith("/api/mutation-audit"))).toBe(false);
+    expect(s.calls[1]?.body).toMatchObject({ name: "legacyReadConfigCb", schema: { text: "string" } });
+  });
+});
+describe("V13 specimens, skills, dashboard and bundle invariants", () => {
+  it("ships legacyReadConfigCb as a built-in specimen after the existing two, and it parses", () => {
+    const s = SPECIMENS[2];
+    expect(s?.id).toBe("legacyReadConfigCb");
+    expect(s?.schema).toEqual({ text: "string" });
+    expect(s?.code).toContain("module.exports = legacyReadConfigCb;");
+    expect(s?.code).toContain("function legacyReadConfigCb(text, cb)");
+    expect(() => parse(s?.code ?? "", { ecmaVersion: "latest", sourceType: "script" })).not.toThrow();
+    expect(new Set(SPECIMENS.map((x) => x.id)).size).toBe(SPECIMENS.length);
+  });
+  it("skills reference lazarus audit, /api/compare-naive, /api/verify-certificate and legacyReadConfigCb", () => {
+    const repo = readText("skills/resurrect-repo/SKILL.md");
+    const proof = readText("skills/prove-parity-and-mutants/SKILL.md");
+    for (const s of ["lazarus audit <dir>", "legacyReadConfigCb", "POST /api/compare-naive"]) expect(repo, s).toContain(s);
+    for (const s of ["lazarus audit", "POST <studio>/api/compare-naive", "POST <studio>/api/verify-certificate", "legacyReadConfigCb", "TAMPER DETECTED"]) expect(proof, s).toContain(s);
+  });
+  it("the dashboard exposes the Naive AI trap, the Ed25519 status and the 1-byte tamper test", () => {
+    const src = readText("ui/src/App.tsx");
+    for (const s of ["compareNaive(", "verifyCertificate(", "testTamper(", "Test 1-Byte Tamper", "TAMPER DETECTED", "VERIFIED", "NAIVE AI TRAP CAUGHT", "UNSIGNED"]) expect(src, s).toContain(s);
+    expect(src).not.toContain("dangerouslySetInnerHTML");
+  });
+  it("app.json gained no dependency, permission or UI field for V13", () => {
+    expect(Object.keys(app).sort()).toEqual(["agents", "author", "contributes", "crons", "description", "displayName", "highlights", "license", "minKiroCrewVersion", "name", "permissions", "repo", "setup", "skills", "tags", "ui", "version"]);
+    expect(app["permissions"]).toEqual({ api: ["/api/status", "/api/crons", "/api/apps/lazarus-crew/config"], events: ["notification", "slots"], mcpTools: ["cron_list", "cron_add"], storage: true, cron: true, network: true });
+    expect(rec(app["ui"])["entry"]).toBe("dist/index.mjs");
+  });
+  it("the rebuilt bundle is newer than every ui/src file, imports only host modules and contains no preview code", () => {
+    const bundlePath = path.join(root, "ui", "dist", "index.mjs");
+    const built = fs.statSync(bundlePath).mtimeMs;
+    for (const f of fs.readdirSync(path.join(root, "ui", "src"))) expect(fs.statSync(path.join(root, "ui", "src", f)).mtimeMs, f).toBeLessThanOrEqual(built + 2000);
+    const code = fs.readFileSync(bundlePath, "utf8");
+    const ast = parse(code, { ecmaVersion: "latest", sourceType: "module" });
+    expect(ast.body.filter((n) => n.type === "ImportDeclaration").map((n) => String(n.source.value)).sort()).toEqual(["@kirocrew/app-sdk", "@kirocrew/app-sdk/ui", "lucide-react", "react", "react/jsx-runtime"]);
+    for (const s of ["compareNaive", "/api/compare-naive", "/api/verify-certificate", "Test 1-Byte Tamper", "legacyReadConfigCb"]) expect(code, s).toContain(s);
+    for (const s of ["mock-sdk", "mock-ui", "preview", "kc-frame", "/__preview", "react-dom"]) expect(code, s).not.toContain(s);
   });
 });
