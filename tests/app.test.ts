@@ -8,11 +8,20 @@ import { parse as parseYaml } from "yaml";
 import {
   DEFAULT_STUDIO_URL,
   MAX_LINK_CHARS,
+  SARIF_EXAMPLES,
+  SARIF_FILE,
   StudioError,
+  auditSarif,
   checkStudio,
   compareNaive,
   flipOneChar,
+  groupFindings,
+  handoffOf,
+  perfLabel,
+  perfParity,
+  readRules,
   readSignature,
+  sarifFileText,
   testTamper,
   verifyCertificate,
   normalizeStudioUrl,
@@ -20,6 +29,8 @@ import {
   studioLabLink,
   verifySpecimen,
   type FetchLike,
+  type HandoffInput,
+  type VerifyReport,
 } from "../ui/src/lazarus-client.js";
 import { SPECIMENS } from "../ui/src/specimens.js";
 
@@ -479,7 +490,7 @@ describe("lazarus-client", () => {
   });
 
   it("builds the Studio's #specimen= lab link for the built-in specimens, capped at 4 KB", () => {
-    expect(SPECIMENS.map((s) => s.id)).toEqual(["stringHash32", "legacy-int-halve", "legacyReadConfigCb"]);
+    expect(SPECIMENS.map((s) => s.id)).toEqual(["stringHash32", "legacy-int-halve", "legacyReadConfigCb", "legacySubclassMeter", "legacyPromiseChain"]);
     for (const s of SPECIMENS) {
       const link = studioLabLink(DEFAULT_STUDIO_URL, s);
       expect(link?.startsWith("https://lazarus-yf0a.onrender.com/#specimen=")).toBe(true);
@@ -691,5 +702,259 @@ describe("V13 specimens, skills, dashboard and bundle invariants", () => {
     expect(ast.body.filter((n) => n.type === "ImportDeclaration").map((n) => String(n.source.value)).sort()).toEqual(["@kirocrew/app-sdk", "@kirocrew/app-sdk/ui", "lucide-react", "react", "react/jsx-runtime"]);
     for (const s of ["compareNaive", "/api/compare-naive", "/api/verify-certificate", "Test 1-Byte Tamper", "legacyReadConfigCb"]) expect(code, s).toContain(s);
     for (const s of ["mock-sdk", "mock-ui", "preview", "kc-frame", "/__preview", "react-dom"]) expect(code, s).not.toContain(s);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// V17 Crew Mission Control: Lazarus V14 to V16 parity
+// ---------------------------------------------------------------------------
+const PERF = { iterations: 4096, legacyMedianUs: 3.8, resurrectedMedianUs: 3.4, legacyOpsPerSec: 263157, resurrectedOpsPerSec: 294117, ratio: 1.12, verdict: "faster", inputs: 16, elapsedMs: 140, budgetMs: 136 };
+const FINDINGS = [
+  { ruleId: "LAZ003", ruleName: "Prototype inheritance", level: "warning", severity: "medium", uri: "ledger.cjs", line: 12, message: "prototype assignment", fix: "Use a class.", snippet: { startLine: 11, lines: ["a", "b", "c"] } },
+  { ruleId: "LAZ001", ruleName: "Int32 truncation", level: "error", severity: "high", uri: "ledger.cjs", line: 30, message: "x | 0 truncation", fix: "Math.trunc(x) || 0 is not equivalent past 2^31.", snippet: { startLine: 29, lines: ["d", "e", "f"] } },
+  { ruleId: "LAZ001", ruleName: "Int32 truncation", level: "error", severity: "high", uri: "audit.cjs", line: 4, message: "x | 0 truncation", fix: "Math.trunc(x) || 0 is not equivalent past 2^31.", snippet: { startLine: 3, lines: ["g", "h"] } },
+  { ruleId: "LAZ006", ruleName: "Require cycle", level: "note", severity: "info", uri: "index.cjs", line: 1, message: "cycle", fix: "Break the cycle.", snippet: { startLine: 1, lines: ["i"] } },
+];
+const SARIF_LOG = { version: "2.1.0", $schema: "https://json.schemastore.org/sarif-2.1.0.json", runs: [{ tool: { driver: { name: "lazarus" } }, results: [] }] };
+const AUDIT = {
+  source: { kind: "example", name: "legacy-circular-ledger" },
+  sarif: SARIF_LOG,
+  summary: {
+    directory: "legacy-circular-ledger",
+    files: 3,
+    readiness: 61,
+    grade: "C",
+    totals: { high: 2, medium: 1, info: 1 },
+    total: 4,
+    byRule: ["LAZ001", "LAZ002", "LAZ003", "LAZ004", "LAZ005", "LAZ006", "LAZ007"].map((id, i) => ({ id, name: id, title: `Rule ${id}`, level: i === 0 ? "error" : "warning", count: id === "LAZ001" ? 2 : id === "LAZ003" || id === "LAZ006" ? 1 : 0 })),
+    entry: "index.cjs",
+    cycles: [["a.cjs", "b.cjs"]],
+  },
+  findings: FINDINGS,
+};
+describe("V17 specimens: five built-ins in order, with their schemas", () => {
+  it("appends legacySubclassMeter and legacyPromiseChain after legacyReadConfigCb", () => {
+    expect(SPECIMENS.map((x) => x.id)).toEqual(["stringHash32", "legacy-int-halve", "legacyReadConfigCb", "legacySubclassMeter", "legacyPromiseChain"]);
+    const meter = SPECIMENS[3];
+    const chain = SPECIMENS[4];
+    expect(meter?.schema).toEqual({ factor: "integer", a: "integer", b: "integer" });
+    expect(meter?.code).toContain("Object.create(Meter.prototype)");
+    expect(meter?.code).toContain("Meter.call(this, unit)");
+    expect(meter?.code).toContain("Math.max.apply(null");
+    expect(chain?.schema).toEqual({ text: "string" });
+    expect(chain?.code).toContain(".then(function (level)");
+    expect(chain?.code).toContain(".catch(function (err)");
+    expect(chain?.code).toContain("module.exports = legacyPromiseChain;");
+    for (const x of SPECIMENS) {
+      expect(() => parse(x.code, { ecmaVersion: "latest", sourceType: "script" }), x.id).not.toThrow();
+      expect(studioLabLink(DEFAULT_STUDIO_URL, x), x.id).toBeDefined();
+    }
+  });
+  it("resurrects legacyPromiseChain with its schema, skips the synchronous-only audit and keeps the V13 request sequence", async () => {
+    const x = SPECIMENS.find((v) => v.id === "legacyPromiseChain");
+    const s = studio({
+      "/api/scan": () => json({ parsed: true, schema: { text: "string", extra: "json" } }),
+      "/api/resurrect": () => sse([{ kind: "result", result: { ...RESULT, name: "legacyPromiseChain", asyncCallback: { kind: "promise-chain", entry: "legacyPromiseChain" }, ruleBlame: [{ rule: "promise-async", status: "applied", sites: 1, reason: "r", legacyLines: [], resurrectedLines: [] }] } }]),
+    });
+    const r = await verifySpecimen(BASE, { name: x?.name ?? "", code: x?.code ?? "", ...(x?.schema !== undefined ? { schema: x.schema } : {}) }, { fetch: s.fetch });
+    expect(r).toMatchObject({ success: true, asyncCallback: true, schema: { text: "string" }, mutation: { ran: false }, rules: { applied: ["promise-async"], rolledBack: [] } });
+    expect(s.calls.map((c) => c.url)).toEqual([`${BASE}/api/scan`, `${BASE}/api/resurrect`]);
+  });
+  it("runs the mutation audit for legacySubclassMeter (synchronous) with its three-parameter schema", async () => {
+    const x = SPECIMENS.find((v) => v.id === "legacySubclassMeter");
+    const s = studio({
+      "/api/scan": () => json({ parsed: true, schema: { factor: "integer" } }),
+      "/api/resurrect": () => sse([{ kind: "result", result: { ...RESULT, name: "legacySubclassMeter" } }]),
+      "/api/mutation-audit": () => json({ totalMutants: 3, killed: 3, survived: 0, killRatePercent: 100, baselineVerified: true }),
+    });
+    const r = await verifySpecimen(BASE, { name: x?.name ?? "", code: x?.code ?? "", ...(x?.schema !== undefined ? { schema: x.schema } : {}) }, { fetch: s.fetch });
+    expect(r.mutation).toMatchObject({ ran: true, killed: 3, total: 3 });
+    expect(s.calls[2]?.body).toMatchObject({ schema: { factor: "integer", a: "integer", b: "integer" } });
+  });
+  it("readRules separates kept rules from rolled-back ones and ignores malformed entries", () => {
+    expect(readRules([{ rule: "bitor-trunc", status: "rolled-back" }, { rule: "var-const", status: "applied" }, { rule: "var-const", status: "applied" }, { nope: 1 }, "x"])).toEqual({ applied: ["var-const"], rolledBack: ["bitor-trunc"] });
+    expect(readRules(undefined)).toBeUndefined();
+  });
+});
+describe("lazarus-client: POST /api/perf-parity (Performance Parity)", () => {
+  it("sends the legacy and resurrected code with the schema and returns ratio, medians and verdict", async () => {
+    const s = studio({ "/api/perf-parity": () => json(PERF) });
+    const p = await perfParity(BASE, { legacyCode: "var h = (n / 2) | 0; h;", modernCode: "Math.trunc(n / 2) || 0", schema: { n: "integer" } }, { fetch: s.fetch });
+    expect(p).toMatchObject({ skipped: false, ratio: 1.12, legacyMedianUs: 3.8, resurrectedMedianUs: 3.4, verdict: "faster", iterations: 4096, inputs: 16 });
+    expect(s.calls).toEqual([{ url: `${BASE}/api/perf-parity`, body: { legacyCode: "var h = (n / 2) | 0; h;", modernCode: "Math.trunc(n / 2) || 0", schema: { n: "integer" } } }]);
+    if (!p.skipped) expect(perfLabel(p)).toBe("1.12x \u00b7 3.4\u00b5s vs 3.8\u00b5s");
+  });
+  it("omits the schema when none is given, and reports a skip as a result", async () => {
+    const s = studio({ "/api/perf-parity": () => json({ skipped: true, reason: "The code is not a benchmarkable function." }) });
+    expect(await perfParity(BASE, { legacyCode: "a", modernCode: "b" }, { fetch: s.fetch })).toEqual({ skipped: true, reason: "The code is not a benchmarkable function." });
+    expect(s.calls[0]?.body).toEqual({ legacyCode: "a", modernCode: "b" });
+  });
+  it("rejects invalid input before any request, and an answer without numbers or with an unknown verdict", async () => {
+    const s = studio({ "/api/perf-parity": () => json({ ...PERF, verdict: "blazing" }) });
+    await expect(perfParity(BASE, { legacyCode: " ", modernCode: "b" }, { fetch: s.fetch })).rejects.toMatchObject({ kind: "invalid-input" });
+    await expect(perfParity(BASE, { legacyCode: "a", modernCode: "x".repeat(64_001) }, { fetch: s.fetch })).rejects.toMatchObject({ kind: "invalid-input" });
+    expect(s.calls).toHaveLength(0);
+    await expect(perfParity(BASE, { legacyCode: "a", modernCode: "b" }, { fetch: s.fetch })).rejects.toMatchObject({ kind: "protocol" });
+    const noNumbers = studio({ "/api/perf-parity": () => json({ verdict: "parity" }) });
+    await expect(perfParity(BASE, { legacyCode: "a", modernCode: "b" }, { fetch: noNumbers.fetch })).rejects.toMatchObject({ kind: "protocol" });
+  });
+  it("maps HTTP and network failures to typed errors and refuses an unsafe Studio URL", async () => {
+    const busy = studio({ "/api/perf-parity": () => json({ error: "A performance benchmark is already running" }, 429) });
+    await expect(perfParity(BASE, { legacyCode: "a", modernCode: "b" }, { fetch: busy.fetch })).rejects.toMatchObject({ kind: "http", status: 429 });
+    const down: FetchLike = () => Promise.reject(new TypeError("Failed to fetch"));
+    await expect(perfParity(BASE, { legacyCode: "a", modernCode: "b" }, { fetch: down })).rejects.toMatchObject({ kind: "network" });
+    await expect(perfParity("http://evil.example", { legacyCode: "a", modernCode: "b" })).rejects.toMatchObject({ kind: "invalid-url" });
+  });
+});
+describe("lazarus-client: POST /api/audit-sarif (SARIF 2.1.0 Risk Audit)", () => {
+  it("lists the three example repositories and the download file name", () => {
+    expect([...SARIF_EXAMPLES]).toEqual(["legacy-circular-ledger", "legacy-invoice-engine", "legacy-text-pipeline"]);
+    expect(SARIF_FILE).toBe("lazarus-crew-audit.sarif");
+  });
+  it("audits an example repository: sends only { example } and reads findings, counts and the SARIF log", async () => {
+    const s = studio({ "/api/audit-sarif": () => json(AUDIT) });
+    const a = await auditSarif(BASE, { example: "legacy-circular-ledger" }, { fetch: s.fetch });
+    expect(s.calls[0]?.body).toEqual({ example: "legacy-circular-ledger" });
+    expect(a).toMatchObject({ source: { kind: "example", name: "legacy-circular-ledger" }, total: 4, files: 3, readiness: 61, grade: "C", totals: { high: 2, medium: 1, info: 1 } });
+    expect(a.byRule.map((r) => r.id)).toEqual(["LAZ001", "LAZ002", "LAZ003", "LAZ004", "LAZ005", "LAZ006", "LAZ007"]);
+    expect(a.findings).toHaveLength(4);
+    expect(a.sarif).toEqual(SARIF_LOG);
+  });
+  it("audits the active specimen code: sends only { code }", async () => {
+    const s = studio({ "/api/audit-sarif": () => json({ ...AUDIT, source: { kind: "code", name: "specimen.js" } }) });
+    const a = await auditSarif(BASE, { code: "var h = (n / 2) | 0;" }, { fetch: s.fetch });
+    expect(s.calls[0]?.body).toEqual({ code: "var h = (n / 2) | 0;" });
+    expect(a.source).toEqual({ kind: "code", name: "specimen.js" });
+  });
+  it("rejects bad sources before any request", async () => {
+    const s = studio({ "/api/audit-sarif": () => json(AUDIT) });
+    await expect(auditSarif(BASE, { code: "  " }, { fetch: s.fetch })).rejects.toMatchObject({ kind: "invalid-input" });
+    await expect(auditSarif(BASE, { code: "x".repeat(64_001) }, { fetch: s.fetch })).rejects.toMatchObject({ kind: "invalid-input" });
+    await expect(auditSarif(BASE, { code: "a", example: "legacy-circular-ledger" } as never, { fetch: s.fetch })).rejects.toMatchObject({ kind: "invalid-input" });
+    await expect(auditSarif(BASE, {} as never, { fetch: s.fetch })).rejects.toMatchObject({ kind: "invalid-input" });
+    expect(s.calls).toHaveLength(0);
+  });
+  it("says a Studio without the route needs V16, and passes an unknown-example 404 through", async () => {
+    const old = studio({});
+    await expect(auditSarif(BASE, { code: "var a;" }, { fetch: old.fetch })).rejects.toThrow(/needs Lazarus V16/);
+    const unknown = studio({ "/api/audit-sarif": () => json({ error: 'Unknown example "nope"' }, 404) });
+    await expect(auditSarif(BASE, { example: "nope" }, { fetch: unknown.fetch })).rejects.toThrow(/Unknown example/);
+    const bad = studio({ "/api/audit-sarif": () => json({ nothing: true }) });
+    await expect(auditSarif(BASE, { code: "var a;" }, { fetch: bad.fetch })).rejects.toMatchObject({ kind: "protocol" });
+  });
+  it("groups findings by severity, then rule id, then file and line; and renders the .sarif text", async () => {
+    const s = studio({ "/api/audit-sarif": () => json(AUDIT) });
+    const a = await auditSarif(BASE, { example: "legacy-circular-ledger" }, { fetch: s.fetch });
+    const groups = groupFindings(a.findings);
+    expect(groups.map((g) => [g.severity, g.count])).toEqual([["high", 2], ["medium", 1], ["info", 1]]);
+    expect(groups[0]?.rules.map((r) => r.ruleId)).toEqual(["LAZ001"]);
+    expect(groups[0]?.rules[0]?.findings.map((f) => f.uri)).toEqual(["audit.cjs", "ledger.cjs"]);
+    expect(groupFindings([])).toEqual([]);
+    const text = sarifFileText(a.sarif);
+    expect(text.endsWith("}\n")).toBe(true);
+    expect(JSON.parse(text)).toEqual(SARIF_LOG);
+  });
+});
+describe("V17 handoff state (Archaeologist -> Necromancer -> Exorcist)", () => {
+  const report = (over: Partial<VerifyReport> = {}): VerifyReport => ({
+    name: "half", schema: { n: "integer" }, success: true, attempts: 2, fuzzRuns: 100, typecheck: { passed: true, errorCount: 0, filesChecked: 1 },
+    mutation: { ran: true, killed: 4, total: 4, survived: 0, killRatePercent: 100, baselineVerified: true }, modernCode: "Math.trunc(n / 2) || 0",
+    rules: { applied: ["var-const"], rolledBack: ["bitor-trunc"] }, ...over,
+  });
+  const base: HandoffInput = { started: true, busy: false, reached: "done", error: "", report: report(), naive: { state: "ok", value: { trap: true, counterexample: { input: "n = -0", legacyOutput: "0", naiveOutput: "-0", reason: "r" }, naiveCode: "", rewrites: [], totalRuns: 100 } }, perf: { state: "ok", value: { skipped: false, ratio: 1.12, legacyMedianUs: 3.8, resurrectedMedianUs: 3.4, verdict: "faster", iterations: 1, inputs: 1 } }, cert: { state: "ok", value: { valid: true, reason: "ok", expectedDigest: "e", actualDigest: "e", keyId: "k" } }, tamper: { state: "idle" } };
+  const status = (i: HandoffInput): string[] => handoffOf(i).map((s) => s.status);
+  it("is three pending stages before a verification starts", () => {
+    const stages = handoffOf({ ...base, started: false, report: null, reached: null });
+    expect(stages.map((s) => s.label)).toEqual(["Archaeologist", "Necromancer", "Exorcist"]);
+    expect(stages.map((s) => s.status)).toEqual(["pending", "pending", "pending"]);
+    expect(stages.every((s) => s.facts.length === 0)).toBe(true);
+  });
+  it("follows the run step by step", () => {
+    const running = (reached: HandoffInput["reached"]): HandoffInput => ({ ...base, busy: true, reached, report: null, naive: { state: "idle" }, perf: { state: "idle" }, cert: { state: "idle" } });
+    expect(status(running("scan"))).toEqual(["running", "pending", "pending"]);
+    expect(status(running("resurrect"))).toEqual(["done", "running", "pending"]);
+    expect(status(running("audit"))).toEqual(["done", "running", "pending"]);
+  });
+  it("is all done with every fact when the run is complete: parity, rules, mutants, Perf Parity, Naive AI trap and Ed25519", () => {
+    const stages = handoffOf(base);
+    expect(stages.map((s) => s.status)).toEqual(["done", "done", "done"]);
+    expect(stages[0]?.facts[0]).toBe("AST scanned: the snippet parses");
+    expect(stages[1]?.facts).toEqual(["2 attempts", "tsc --strict: 0 errors", "rules applied: var-const", "rules rolled back: bitor-trunc"]);
+    const ex = stages[2]?.facts ?? [];
+    expect(ex).toEqual(expect.arrayContaining(["Object.is parity: PROVEN (100 fuzz runs)", "Mutants killed: 4/4 (100%)", "Naive AI trap: caught", "Perf Parity: 1.12x \u00b7 3.4\u00b5s vs 3.8\u00b5s (faster)", "Ed25519: VERIFIED"]));
+  });
+  it("shows the Exorcist running while the follow-up checks are in flight", () => {
+    expect(status({ ...base, perf: { state: "running" } })[2]).toBe("running");
+    expect(status({ ...base, naive: { state: "running" } })[2]).toBe("running");
+  });
+  it("warns for a survivor, a slower rewrite or an unsigned Studio, and does not warn when a check is skipped by design", () => {
+    const survivor = report({ mutation: { ran: true, killed: 3, total: 4, survived: 1, killRatePercent: 75, baselineVerified: true } });
+    expect(status({ ...base, report: survivor })[2]).toBe("warn");
+    expect(status({ ...base, perf: { state: "ok", value: { skipped: false, ratio: 0.6, legacyMedianUs: 1, resurrectedMedianUs: 1.6, verdict: "slower", iterations: 1, inputs: 1 } } })[2]).toBe("warn");
+    expect(status({ ...base, cert: { state: "skipped", reason: "unsigned" } })[2]).toBe("warn");
+    expect(handoffOf({ ...base, cert: { state: "skipped", reason: "unsigned" } })[2]?.facts).toContain("Ed25519: UNSIGNED");
+    const asyncRun: HandoffInput = { ...base, report: report({ asyncCallback: true, mutation: { ran: false, reason: "async" } }), naive: { state: "skipped", reason: "sync only" }, perf: { state: "skipped", reason: "sync only" } };
+    expect(status(asyncRun)).toEqual(["done", "done", "done"]);
+    expect(handoffOf(asyncRun)[2]?.facts).toEqual(expect.arrayContaining(["Mutants: not run (async)", "Naive AI trap: not run (sync only)", "Perf Parity: not run (sync only)"]));
+  });
+  it("fails the Exorcist for unproven parity, a rejected signature, an unverified baseline or an undetected tamper", () => {
+    const bad = handoffOf({ ...base, report: report({ success: false, counterexample: "n = -0" }) });
+    expect(bad.map((s) => s.status)).toEqual(["done", "failed", "failed"]);
+    expect(bad[2]?.facts).toEqual(["Object.is parity: NOT PROVEN", "counterexample: n = -0"]);
+    expect(status({ ...base, cert: { state: "ok", value: { valid: false, reason: "r", expectedDigest: "e", actualDigest: "f", keyId: "k" } } })[2]).toBe("failed");
+    expect(status({ ...base, report: report({ mutation: { ran: true, killed: 0, total: 3, survived: 3, killRatePercent: 0, baselineVerified: false } }) })[2]).toBe("failed");
+    const intact = { valid: true, reason: "r", expectedDigest: "e", actualDigest: "e", keyId: "k" };
+    expect(status({ ...base, tamper: { state: "ok", value: { intact, tampered: intact, detected: false } } })[2]).toBe("failed");
+    expect(handoffOf({ ...base, tamper: { state: "ok", value: { intact, tampered: { ...intact, valid: false }, detected: true } } })[2]?.facts).toContain("1-byte tamper: detected");
+  });
+  it("marks the stage that failed or was cancelled, with the error as the fact", () => {
+    const scanFail = handoffOf({ ...base, report: null, reached: "scan", error: "The snippet does not parse: x", naive: { state: "idle" }, perf: { state: "idle" }, cert: { state: "idle" } });
+    expect(scanFail.map((s) => s.status)).toEqual(["failed", "pending", "pending"]);
+    expect(scanFail[0]?.facts).toEqual(["The snippet does not parse: x"]);
+    const resurrectFail = handoffOf({ ...base, report: null, reached: "resurrect", error: "Resurrection: no answer within 60 s." });
+    expect(resurrectFail.map((s) => s.status)).toEqual(["done", "failed", "pending"]);
+    const cancelled = handoffOf({ ...base, report: null, reached: "resurrect", error: "" });
+    expect(cancelled[1]?.facts).toEqual(["Cancelled before a result"]);
+  });
+  it("never invents rules for a Studio older than V15", () => {
+    expect(handoffOf({ ...base, report: report({ rules: undefined as never }) })[1]?.facts).toContain("rules applied / rolled back: not reported by this Studio");
+  });
+});
+describe("V17 dashboard, skills and bundle invariants", () => {
+  const src = readText("ui/src/App.tsx");
+  it("the dashboard has the handoff bar, Performance Parity next to the other checks, and the SARIF panel with download", () => {
+    for (const s of ["handoffOf(", "HandoffBar", "perfParity(", "PerfParityBlock", "Perf Parity:", "auditSarif(", "SARIF 2.1.0 Risk Audit", "Run SARIF Audit", "Download .sarif", "SARIF_FILE", "createObjectURL", "revokeObjectURL", "groupFindings(", "SARIF_EXAMPLES", "Active specimen", "aria-expanded"]) expect(src, s).toContain(s);
+    expect(src).not.toContain("dangerouslySetInnerHTML");
+    expect(src.indexOf("<NaiveTrap")).toBeLessThan(src.indexOf("<PerfParityBlock"));
+    expect(src.indexOf("<PerfParityBlock")).toBeLessThan(src.indexOf("<Signature"));
+    expect(src.indexOf("{started && <HandoffBar")).toBeLessThan(src.indexOf("<VerifyResult report"));
+  });
+  it("the five specimen buttons come from SPECIMENS and the Studio calls stay at https or localhost only", () => {
+    expect(src).toContain("SPECIMENS.map((s) =>");
+    expect(readText("ui/src/lazarus-client.ts")).toContain('"/api/perf-parity"');
+    expect(readText("ui/src/lazarus-client.ts")).toContain('"/api/audit-sarif"');
+  });
+  it("skills mention --sarif, /api/audit-sarif, /api/perf-parity, circular CommonJS and the ES5 idiom and Promise-chain lifters", () => {
+    const repo = readText("skills/resurrect-repo/SKILL.md");
+    const proof = readText("skills/prove-parity-and-mutants/SKILL.md");
+    for (const s of ["--sarif", "POST <studio>/api/audit-sarif", "Circular CommonJS", "ES5 idioms", "Promise chains", "legacySubclassMeter", "legacyPromiseChain", "legacy-circular-ledger"]) expect(repo, s).toContain(s);
+    for (const s of ["--sarif", "POST <studio>/api/perf-parity", "POST <studio>/api/audit-sarif", "circular CommonJS", "legacySubclassMeter", "legacyPromiseChain", "legacyReadConfigCb"]) expect(proof, s).toContain(s);
+  });
+  it("app.json is unchanged in shape: no new permission, dependency or UI field", () => {
+    expect(app["permissions"]).toEqual({ api: ["/api/status", "/api/crons", "/api/apps/lazarus-crew/config"], events: ["notification", "slots"], mcpTools: ["cron_list", "cron_add"], storage: true, cron: true, network: true });
+    expect(rec(app["ui"])["entry"]).toBe("dist/index.mjs");
+    const pkg = readJson("package.json");
+    expect(Object.keys(rec(pkg["dependencies"]))).toEqual([]);
+    expect(Object.keys(rec(pkg["devDependencies"])).sort()).toEqual(["@types/node", "acorn", "react", "react-dom", "typescript", "vitest", "yaml"]);
+  });
+  it("the rebuilt bundle is newer than every ui/src file, keeps the host modules external and has no preview code", () => {
+    const bundlePath = path.join(root, "ui", "dist", "index.mjs");
+    const built = fs.statSync(bundlePath).mtimeMs;
+    for (const f of fs.readdirSync(path.join(root, "ui", "src"))) expect(fs.statSync(path.join(root, "ui", "src", f)).mtimeMs, f).toBeLessThanOrEqual(built + 2000);
+    const code = fs.readFileSync(bundlePath, "utf8");
+    const ast = parse(code, { ecmaVersion: "latest", sourceType: "module" });
+    expect(ast.body.filter((n) => n.type === "ImportDeclaration").map((n) => String(n.source.value)).sort()).toEqual(["@kirocrew/app-sdk", "@kirocrew/app-sdk/ui", "lucide-react", "react", "react/jsx-runtime"]);
+    for (const s of ["/api/perf-parity", "/api/audit-sarif", "lazarus-crew-audit.sarif", "Run SARIF Audit", "Download .sarif", "legacySubclassMeter", "legacyPromiseChain", "Archaeologist", "Necromancer", "Exorcist"]) expect(code, s).toContain(s);
+    for (const s of ["mock-sdk", "mock-ui", "preview", "kc-frame", "/__preview", "react-dom", "PROXIED_API_PATHS"]) expect(code, s).not.toContain(s);
   });
 });

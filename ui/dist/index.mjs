@@ -1,7 +1,7 @@
 import { jsxs, Fragment, jsx } from "react/jsx-runtime";
 import { useAppApi, useAppInfo, useNotify, useChatLauncher, useAppEvents } from "@kirocrew/app-sdk";
 import { PageHeader, StatCard, Card, CardTitle, Btn, Input, Badge, EmptyState } from "@kirocrew/app-sdk/ui";
-import { Zap, Send, ShieldCheck, Activity, CalendarClock } from "lucide-react";
+import { Zap, Send, ShieldCheck, Activity, ChevronDown, ChevronRight, CalendarClock, Download } from "lucide-react";
 import { useState, useRef, useCallback, useEffect } from "react";
 class StudioError extends Error {
   constructor(kind, message, status) {
@@ -14,7 +14,7 @@ class StudioError extends Error {
   status;
 }
 const DEFAULT_STUDIO_URL = "https://lazarus-yf0a.onrender.com";
-const TIMEOUTS = { health: 5e3, scan: 1e4, resurrect: 6e4, audit: 45e3, naive: 45e3, certificate: 1e4 };
+const TIMEOUTS = { health: 5e3, scan: 1e4, resurrect: 6e4, audit: 45e3, naive: 45e3, certificate: 1e4, perf: 2e4, sarif: 25e3 };
 const MAX_SPECIMEN_CHARS = 64e3;
 const MAX_LINK_CHARS = 4096;
 function normalizeStudioUrl(raw) {
@@ -112,6 +112,17 @@ async function checkStudio(rawUrl, opts = {}) {
     return { state: "offline", error: err instanceof Error ? err.message : String(err) };
   }
 }
+function readRules(v) {
+  if (!Array.isArray(v)) return void 0;
+  const applied = [];
+  const rolledBack = [];
+  for (const e of v) {
+    if (!isRecord$1(e) || typeof e["rule"] !== "string") continue;
+    if (e["status"] === "applied" && !applied.includes(e["rule"])) applied.push(e["rule"]);
+    else if (e["status"] === "rolled-back" && !rolledBack.includes(e["rule"])) rolledBack.push(e["rule"]);
+  }
+  return { applied, rolledBack };
+}
 const KINDS = ["integer", "number", "string", "boolean", "json"];
 const isFlatSchema = (v) => isRecord$1(v) && Object.values(v).every((k) => typeof k === "string" && KINDS.includes(k));
 async function readResurrectStream(response, signal) {
@@ -193,6 +204,7 @@ async function verifySpecimen(rawUrl, specimen, opts = {}) {
   const typecheck = summarizeTypecheck(result["typecheck"]);
   const signature = isRecord$1(result["certificate"]) ? readSignature(result["certificate"]["signature"]) : void 0;
   const asyncCallback = isRecord$1(result["asyncCallback"]);
+  const rules = readRules(result["ruleBlame"]);
   let mutation;
   if (!success) {
     mutation = { ran: false, reason: "Parity was not proven, so there is no verified code to attack." };
@@ -232,7 +244,8 @@ async function verifySpecimen(rawUrl, specimen, opts = {}) {
     mutation,
     modernCode,
     ...signature !== void 0 ? { certificate: signature } : {},
-    ...asyncCallback ? { asyncCallback: true } : {}
+    ...asyncCallback ? { asyncCallback: true } : {},
+    ...rules !== void 0 ? { rules } : {}
   };
 }
 const str = (v, fallback = "") => typeof v === "string" ? v : fallback;
@@ -295,6 +308,149 @@ async function testTamper(rawUrl, signature, resurrectedCode, opts = {}) {
   const tampered = await verifyCertificate(rawUrl, { signature, resurrectedCode: flipOneChar(resurrectedCode) }, opts);
   return { intact, tampered, detected: intact.valid && !tampered.valid };
 }
+const PERF_VERDICTS = ["faster", "parity", "slower"];
+const finite = (v) => typeof v === "number" && Number.isFinite(v);
+async function perfParity(rawUrl, input, opts = {}) {
+  const base = normalizeStudioUrl(rawUrl);
+  if (input.legacyCode.trim() === "" || input.modernCode.trim() === "") throw new StudioError("invalid-input", "Performance Parity needs the legacy code and the resurrected code.");
+  if (input.legacyCode.length > MAX_SPECIMEN_CHARS || input.modernCode.length > MAX_SPECIMEN_CHARS) throw new StudioError("invalid-input", `The code is longer than the ${MAX_SPECIMEN_CHARS} characters the Studio accepts.`);
+  const body = { legacyCode: input.legacyCode, modernCode: input.modernCode, ...input.schema !== void 0 ? { schema: input.schema } : {} };
+  const data = await postJson(base, "/api/perf-parity", body, TIMEOUTS.perf, "Performance Parity", opts);
+  if (!isRecord$1(data)) throw new StudioError("protocol", "Performance Parity: unexpected answer");
+  if (data["skipped"] === true) return { skipped: true, reason: str(data["reason"], "The Studio skipped the benchmark.") };
+  if (!finite(data["ratio"]) || !finite(data["legacyMedianUs"]) || !finite(data["resurrectedMedianUs"]) || typeof data["verdict"] !== "string" || !PERF_VERDICTS.includes(data["verdict"])) {
+    throw new StudioError("protocol", "Performance Parity: the answer has no ratio, medians or verdict");
+  }
+  return {
+    skipped: false,
+    ratio: data["ratio"],
+    legacyMedianUs: data["legacyMedianUs"],
+    resurrectedMedianUs: data["resurrectedMedianUs"],
+    verdict: data["verdict"],
+    iterations: finite(data["iterations"]) ? data["iterations"] : 0,
+    inputs: finite(data["inputs"]) ? data["inputs"] : 0
+  };
+}
+function perfLabel(p) {
+  const us = (n) => `${n >= 100 ? n.toFixed(0) : n >= 1 ? n.toFixed(1) : n.toFixed(2)}µs`;
+  return `${p.ratio.toFixed(2)}x · ${us(p.resurrectedMedianUs)} vs ${us(p.legacyMedianUs)}`;
+}
+const SARIF_EXAMPLES = ["legacy-circular-ledger", "legacy-invoice-engine", "legacy-text-pipeline"];
+const SARIF_FILE = "lazarus-crew-audit.sarif";
+const SEVERITIES = ["high", "medium", "info"];
+const LEVEL_SEVERITY = { error: "high", warning: "medium", note: "info" };
+const sev = (v, level) => typeof v === "string" && SEVERITIES.includes(v) ? v : LEVEL_SEVERITY[String(level)] ?? "info";
+function readFinding(v) {
+  if (!isRecord$1(v) || typeof v["ruleId"] !== "string" || !isRecord$1(v["snippet"])) return [];
+  const lines = Array.isArray(v["snippet"]["lines"]) ? v["snippet"]["lines"].filter((l) => typeof l === "string") : [];
+  return [{ ruleId: v["ruleId"], ruleName: str(v["ruleName"]), severity: sev(v["severity"], v["level"]), uri: str(v["uri"], "specimen.js"), line: finite(v["line"]) ? v["line"] : 1, message: str(v["message"]), fix: str(v["fix"]), snippet: { startLine: finite(v["snippet"]["startLine"]) ? v["snippet"]["startLine"] : 1, lines } }];
+}
+async function auditSarif(rawUrl, source, opts = {}) {
+  const base = normalizeStudioUrl(rawUrl);
+  const hasCode = "code" in source;
+  const hasExample = "example" in source;
+  if (hasCode === hasExample) throw new StudioError("invalid-input", "Audit either the specimen code or one example repository.");
+  if ("code" in source) {
+    if (source.code.trim() === "") throw new StudioError("invalid-input", "Paste a legacy snippet or pick a built-in specimen first.");
+    if (source.code.length > MAX_SPECIMEN_CHARS) throw new StudioError("invalid-input", `The snippet is ${source.code.length} characters; the Studio accepts at most ${MAX_SPECIMEN_CHARS}.`);
+  }
+  let data;
+  try {
+    data = await postJson(base, "/api/audit-sarif", "code" in source ? { code: source.code } : { example: source.example }, TIMEOUTS.sarif, "SARIF audit", opts);
+  } catch (err) {
+    if (err instanceof StudioError && err.kind === "http" && err.status === 404 && !/example/i.test(err.message)) throw new StudioError("http", "SARIF audit: this Studio has no POST /api/audit-sarif (it needs Lazarus V16).", 404);
+    throw err;
+  }
+  if (!isRecord$1(data) || !isRecord$1(data["sarif"]) || !isRecord$1(data["summary"]) || !Array.isArray(data["findings"]) || !isRecord$1(data["source"])) throw new StudioError("protocol", "SARIF audit: unexpected answer");
+  const summary = data["summary"];
+  const totals = isRecord$1(summary["totals"]) ? summary["totals"] : {};
+  const count = (k) => finite(totals[k]) ? totals[k] : 0;
+  const findings = data["findings"].flatMap(readFinding);
+  const byRule = Array.isArray(summary["byRule"]) ? summary["byRule"].flatMap((r) => isRecord$1(r) && typeof r["id"] === "string" ? [{ id: r["id"], title: str(r["title"], str(r["name"])), severity: sev(void 0, r["level"]), count: finite(r["count"]) ? r["count"] : 0 }] : []) : [];
+  return {
+    source: { kind: data["source"]["kind"] === "example" ? "example" : "code", name: str(data["source"]["name"], "specimen.js") },
+    findings,
+    byRule,
+    totals: { high: count("high"), medium: count("medium"), info: count("info") },
+    total: finite(summary["total"]) ? summary["total"] : findings.length,
+    files: finite(summary["files"]) ? summary["files"] : 0,
+    readiness: finite(summary["readiness"]) ? summary["readiness"] : 0,
+    grade: str(summary["grade"]),
+    sarif: data["sarif"]
+  };
+}
+const SEVERITY_LABEL = [
+  ["high", "High · error"],
+  ["medium", "Medium · warning"],
+  ["info", "Info · note"]
+];
+function groupFindings(findings) {
+  const groups = [];
+  for (const [severity, label] of SEVERITY_LABEL) {
+    const inSeverity = findings.filter((f) => f.severity === severity);
+    if (inSeverity.length === 0) continue;
+    const ids = [...new Set(inSeverity.map((f) => f.ruleId))].sort();
+    groups.push({
+      severity,
+      label,
+      count: inSeverity.length,
+      rules: ids.map((ruleId) => {
+        const items = inSeverity.filter((f) => f.ruleId === ruleId).sort((a, b) => a.uri === b.uri ? a.line - b.line : a.uri < b.uri ? -1 : 1);
+        return { ruleId, ruleName: items[0]?.ruleName ?? ruleId, findings: items };
+      })
+    });
+  }
+  return groups;
+}
+function sarifFileText(sarif) {
+  return `${JSON.stringify(sarif, null, 2)}
+`;
+}
+const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+function handoffOf(input) {
+  const { started, busy, reached, error, report } = input;
+  const failedNow = !busy && report === null;
+  const why = error !== "" ? error : "Cancelled before a result";
+  const pendingStage = (id, label) => ({ id, label, status: "pending", facts: [] });
+  if (!started) return [pendingStage("archaeologist", "Archaeologist"), pendingStage("necromancer", "Necromancer"), pendingStage("exorcist", "Exorcist")];
+  const scanned = reached !== null && reached !== "scan";
+  const archaeologist = {
+    id: "archaeologist",
+    label: "Archaeologist",
+    status: scanned ? "done" : failedNow ? "failed" : "running",
+    facts: scanned ? ["AST scanned: the snippet parses", ...report !== void 0 && report !== null ? [`fuzz schema ${JSON.stringify(report.schema)}`] : []] : failedNow ? [why] : ["Scanning (POST /api/scan)"]
+  };
+  let necromancer;
+  if (!scanned) necromancer = pendingStage("necromancer", "Necromancer");
+  else if (report === null) {
+    const resurrecting = reached === "resurrect";
+    necromancer = { id: "necromancer", label: "Necromancer", status: failedNow && resurrecting ? "failed" : "running", facts: failedNow && resurrecting ? [why] : ["Resurrecting and fuzzing (POST /api/resurrect)"] };
+  } else {
+    const facts = [plural(report.attempts, "attempt"), report.typecheck === void 0 ? "tsc --strict: not reported" : `tsc --strict: ${plural(report.typecheck.errorCount, "error")}`];
+    if (report.rules !== void 0) facts.push(`rules applied: ${report.rules.applied.join(", ") || "none"}`, `rules rolled back: ${report.rules.rolledBack.join(", ") || "none"}`);
+    else facts.push("rules applied / rolled back: not reported by this Studio");
+    necromancer = { id: "necromancer", label: "Necromancer", status: report.success ? "done" : "failed", facts };
+  }
+  let exorcist;
+  if (report === null) exorcist = pendingStage("exorcist", "Exorcist");
+  else if (!report.success) {
+    exorcist = { id: "exorcist", label: "Exorcist", status: "failed", facts: ["Object.is parity: NOT PROVEN", ...report.counterexample !== void 0 ? [`counterexample: ${report.counterexample}`] : []] };
+  } else {
+    const m = report.mutation;
+    const { naive, perf, cert, tamper } = input;
+    const facts = [`Object.is parity: PROVEN (${plural(report.fuzzRuns, "fuzz run")})`];
+    facts.push(m.ran ? `Mutants killed: ${m.killed}/${m.total} (${m.killRatePercent}%)` : `Mutants: not run (${m.reason})`);
+    facts.push(naive.state === "ok" ? naive.value.trap ? "Naive AI trap: caught" : "Naive AI trap: none over the fuzzed domain" : `Naive AI trap: ${naive.state === "skipped" ? `not run (${naive.reason})` : naive.state === "error" ? `unavailable (${naive.error})` : "checking"}`);
+    facts.push(perf.state === "ok" ? perf.value.skipped ? `Perf Parity: skipped (${perf.value.reason})` : `Perf Parity: ${perfLabel(perf.value)} (${perf.value.verdict})` : `Perf Parity: ${perf.state === "skipped" ? `not run (${perf.reason})` : perf.state === "error" ? `unavailable (${perf.error})` : "measuring"}`);
+    facts.push(cert.state === "ok" ? cert.value.valid ? "Ed25519: VERIFIED" : "Ed25519: TAMPER DETECTED" : cert.state === "skipped" ? "Ed25519: UNSIGNED" : cert.state === "error" ? `Ed25519: unavailable (${cert.error})` : "Ed25519: verifying");
+    if (tamper.state === "ok") facts.push(tamper.value.detected ? "1-byte tamper: detected" : "1-byte tamper: NOT detected");
+    const inFlight = busy || [naive, perf, cert].some((e) => e.state === "running" || e.state === "idle");
+    const bad = cert.state === "ok" && !cert.value.valid || m.ran && !m.baselineVerified || tamper.state === "ok" && !tamper.value.detected;
+    const warn = m.ran && m.survived > 0 || cert.state === "skipped" || cert.state === "error" || naive.state === "error" || perf.state === "error" || perf.state === "ok" && !perf.value.skipped && perf.value.verdict === "slower";
+    exorcist = { id: "exorcist", label: "Exorcist", status: inFlight ? "running" : bad ? "failed" : warn ? "warn" : "done", facts };
+  }
+  return [archaeologist, necromancer, exorcist];
+}
 function studioLabLink(rawUrl, specimen) {
   let base;
   try {
@@ -332,6 +488,22 @@ const SPECIMENS = [
     code: 'function parsePort(raw, cb) {\n  var text = String(raw).trim();\n  if (text.indexOf("port=") === 0) text = text.slice(5);\n  var port = parseInt(text, 10);\n  if (isNaN(port)) return cb(new TypeError("Port must be a number: " + JSON.stringify(raw)));\n  if (port < 1 || port > 65535) return cb(new RangeError("Port out of range: " + port));\n  cb(null, port);\n}\n\nfunction legacyReadConfigCb(text, cb) {\n  if (typeof text !== "string") return cb(new TypeError("Config must be a string"));\n  parsePort(text, function (err, port) {\n    if (err) return cb(err);\n    var config = { port: port, secure: port === 443 || port === 8443, source: "legacy-ini" };\n    setTimeout(function () {\n      cb(null, config);\n    }, 0);\n  });\n}\n\nmodule.exports = legacyReadConfigCb;',
     schema: { text: "string" },
     note: "Node.js error-first callback (cb(err, config)) becomes async/await; both the resolved and the rejected settlements are fuzzed. The mutation audit and the Naive AI trap apply to synchronous specimens only."
+  },
+  {
+    id: "legacySubclassMeter",
+    label: "legacySubclassMeter",
+    name: "legacySubclassMeter",
+    code: '// ES5 inheritance meter: Object.create + Parent.call + scope-safe constructor, arguments and apply\nfunction Meter(unit) {\n  if (!(this instanceof Meter)) return new Meter(unit);\n  this.unit = unit;\n  this.readings = [];\n}\nMeter.prototype.record = function () {\n  var values = Array.prototype.slice.call(arguments);\n  for (var i = 0; i < values.length; i++) {\n    this.readings.push(values[i]);\n  }\n  return this;\n};\nMeter.prototype.total = function () {\n  var sum = 0;\n  for (var i = 0; i < this.readings.length; i++) {\n    sum += this.readings[i];\n  }\n  return sum;\n};\nfunction ScaledMeter(unit, factor) {\n  if (!(this instanceof ScaledMeter)) return new ScaledMeter(unit, factor);\n  Meter.call(this, unit);\n  this.factor = factor;\n}\nScaledMeter.prototype = Object.create(Meter.prototype);\nScaledMeter.prototype.constructor = ScaledMeter;\nScaledMeter.prototype.scaled = function () {\n  return this.total() * this.factor;\n};\nfunction peak() {\n  return Math.max.apply(null, Array.prototype.slice.call(arguments));\n}\nvar meter = new ScaledMeter("kWh", factor);\nmeter.record(a, b, a + b);\npeak(meter.scaled(), meter.total(), a);',
+    schema: { factor: "integer", a: "integer", b: "integer" },
+    note: "ES5 prototype inheritance (Object.create, Parent.call) and arguments.apply: the idiom lifter rewrites them to a class, rest parameters and spread, and the fuzzer proves exact Object.is parity."
+  },
+  {
+    id: "legacyPromiseChain",
+    label: "legacyPromiseChain",
+    name: "legacyPromiseChain",
+    code: '// Legacy Promise chain (ES2015 era): load a level, format it, and recover from a range error with .catch\nfunction loadLevel(raw) {\n  return new Promise(function (resolve, reject) {\n    var level = parseInt(raw, 10);\n    if (isNaN(level)) reject(new TypeError("Level must be a number: " + raw));\n    else if (level < 0 || level > 100) reject(new RangeError("Level out of range: " + level));\n    else setTimeout(function () { resolve(level); }, 0);\n  });\n}\n\nfunction legacyPromiseChain(text) {\n  if (typeof text !== "string") return Promise.reject(new TypeError("Level must be a string"));\n  return loadLevel(text)\n    .then(function (level) {\n      return { level: level, band: level >= 50 ? "high" : "low" };\n    })\n    .catch(function (err) {\n      if (err instanceof RangeError) return { level: 100, band: "clamped" };\n      throw err;\n    });\n}\n\nmodule.exports = legacyPromiseChain;',
+    schema: { text: "string" },
+    note: "A .then().catch() Promise chain becomes async/await with try/catch; both the resolved and the rejected settlements are fuzzed. The mutation audit, the Naive AI trap and Performance Parity apply to synchronous specimens only."
   }
 ];
 const APP = "lazarus-crew";
@@ -390,6 +562,13 @@ function LazarusCrewPage() {
   const [naive, setNaive] = useState(IDLE);
   const [cert, setCert] = useState(IDLE);
   const [tamper, setTamper] = useState(IDLE);
+  const [perf, setPerf] = useState(IDLE);
+  const [started, setStarted] = useState(false);
+  const [reached, setReached] = useState(null);
+  const [sarifOpen, setSarifOpen] = useState(false);
+  const [sarifSource, setSarifSource] = useState("specimen");
+  const [sarif, setSarif] = useState(IDLE);
+  const sarifRef = useRef(null);
   const abortRef = useRef(null);
   const extrasRef = useRef(null);
   useAppEvents("notification", () => setNotifications((n) => n + 1));
@@ -430,6 +609,7 @@ function LazarusCrewPage() {
       healthSeq.current++;
       abortRef.current?.abort();
       extrasRef.current?.abort();
+      sarifRef.current?.abort();
     };
   }, [refreshHealth]);
   async function saveConfig() {
@@ -470,8 +650,11 @@ function LazarusCrewPage() {
     setReport(null);
     setVerifyError("");
     setNaive(IDLE);
+    setPerf(IDLE);
     setCert(IDLE);
     setTamper(IDLE);
+    setStarted(false);
+    setReached(null);
   }
   async function runExtras(r, url) {
     extrasRef.current?.abort();
@@ -487,6 +670,16 @@ function LazarusCrewPage() {
         if (live()) setNaive({ state: "ok", value });
       } catch (err) {
         if (live()) setNaive({ state: "error", error: errorText(err) });
+      }
+    }
+    if (r.asyncCallback === true) setPerf({ state: "skipped", reason: "Error-first callback and Promise-chain specimens settle asynchronously: Performance Parity covers synchronous specimens." });
+    else {
+      setPerf({ state: "running" });
+      try {
+        const value = await perfParity(url, { legacyCode: code, modernCode: r.modernCode, ...isFlatSchema(r.schema) ? { schema: r.schema } : {} }, { signal: ctl.signal });
+        if (live()) setPerf({ state: "ok", value });
+      } catch (err) {
+        if (live()) setPerf({ state: "error", error: errorText(err) });
       }
     }
     if (r.certificate === void 0) {
@@ -535,8 +728,19 @@ ${code}
     const ctl = new AbortController();
     abortRef.current = ctl;
     resetResults();
+    setStarted(true);
     try {
-      const r = await verifySpecimen(config.lazarusStudioUrl, { name, code, ...schema !== void 0 ? { schema } : {} }, { signal: ctl.signal, onStep: setStep });
+      const r = await verifySpecimen(
+        config.lazarusStudioUrl,
+        { name, code, ...schema !== void 0 ? { schema } : {} },
+        {
+          signal: ctl.signal,
+          onStep: (s) => {
+            setStep(s);
+            setReached(s);
+          }
+        }
+      );
       if (ctl.signal.aborted) return;
       setReport(r);
       notify(r.success ? `Parity proven for ${r.name}` : `Parity NOT proven for ${r.name}`);
@@ -551,7 +755,20 @@ ${code}
       }
     }
   }
+  async function runSarif() {
+    sarifRef.current?.abort();
+    const ctl = new AbortController();
+    sarifRef.current = ctl;
+    setSarif({ state: "running" });
+    try {
+      const value = await auditSarif(config.lazarusStudioUrl, sarifSource === "specimen" ? { code } : { example: sarifSource }, { signal: ctl.signal });
+      if (!ctl.signal.aborted) setSarif({ state: "ok", value });
+    } catch (err) {
+      if (!ctl.signal.aborted) setSarif({ state: "error", error: errorText(err) });
+    }
+  }
   const busy = step !== null;
+  const stages = handoffOf({ started, busy, reached, error: verifyError, report, naive, perf, cert, tamper });
   const link = studioLabLink(config.lazarusStudioUrl, { name, code });
   const statusValue = status.state === "loading" ? "..." : status.state === "error" ? "Unavailable" : "Online";
   const statusDetail = status.state === "ok" ? [typeof status.value["version"] === "string" ? `v${status.value["version"]}` : "", typeof status.value["provider"] === "string" ? status.value["provider"] : ""].filter(Boolean).join(" · ") : status.state === "error" ? status.error : "";
@@ -619,7 +836,15 @@ ${code}
           "..."
         ] }),
         verifyError !== "" && /* @__PURE__ */ jsx("p", { className: "text-xs mt-3", role: "alert", style: { color: "#ef4444" }, children: verifyError }),
-        report !== null && /* @__PURE__ */ jsx(VerifyResult, { report, naive, cert, tamper, onTamper: () => void runTamper() })
+        started && /* @__PURE__ */ jsx(HandoffBar, { stages }),
+        report !== null && /* @__PURE__ */ jsx(VerifyResult, { report, naive, perf, cert, tamper, onTamper: () => void runTamper() })
+      ] }),
+      /* @__PURE__ */ jsxs(Card, { className: "mb-6", children: [
+        /* @__PURE__ */ jsx(CardTitle, { children: /* @__PURE__ */ jsxs(Btn, { onClick: () => setSarifOpen((o) => !o), "aria-expanded": sarifOpen, "aria-controls": "sarif-panel", children: [
+          sarifOpen ? /* @__PURE__ */ jsx(ChevronDown, { size: 14, className: "inline mr-1" }) : /* @__PURE__ */ jsx(ChevronRight, { size: 14, className: "inline mr-1" }),
+          "SARIF 2.1.0 Risk Audit"
+        ] }) }),
+        sarifOpen && /* @__PURE__ */ jsx(SarifPanel, { id: "sarif-panel", source: sarifSource, onSource: setSarifSource, audit: sarif, onRun: () => void runSarif() })
       ] }),
       /* @__PURE__ */ jsxs("div", { className: "grid gap-3.5 grid-cols-[repeat(auto-fit,minmax(320px,1fr))]", children: [
         /* @__PURE__ */ jsxs(Card, { children: [
@@ -718,6 +943,171 @@ function NaiveTrap({ naive }) {
     ] }) : /* @__PURE__ */ jsx("p", { className: "text-muted", children: n.note })
   ] });
 }
+function PerfParityBlock({ perf }) {
+  if (perf.state === "idle") return null;
+  if (perf.state === "running") return /* @__PURE__ */ jsx("p", { className: "text-xs text-muted", children: "Performance Parity (POST /api/perf-parity)..." });
+  if (perf.state === "skipped") return /* @__PURE__ */ jsxs("p", { className: "text-muted text-xs", children: [
+    "Performance Parity not run: ",
+    perf.reason
+  ] });
+  if (perf.state === "error") return /* @__PURE__ */ jsxs("p", { className: "text-xs", style: RED, children: [
+    "Performance Parity unavailable: ",
+    perf.error
+  ] });
+  const p = perf.value;
+  if (p.skipped) return /* @__PURE__ */ jsxs("p", { className: "text-muted text-xs", children: [
+    "Performance Parity skipped by the Studio: ",
+    p.reason
+  ] });
+  return /* @__PURE__ */ jsx("div", { className: "text-xs space-y-1", "data-testid": "perf-parity", children: /* @__PURE__ */ jsxs("div", { className: "flex flex-wrap gap-2", children: [
+    /* @__PURE__ */ jsxs(Badge, { title: "legacy time / resurrected time per call; above 1 the resurrected code is faster", children: [
+      "Perf Parity: ",
+      perfLabel(p)
+    ] }),
+    /* @__PURE__ */ jsxs(Badge, { children: [
+      "verdict: ",
+      p.verdict
+    ] }),
+    /* @__PURE__ */ jsxs(Badge, { children: [
+      "ratio ",
+      p.ratio.toFixed(2),
+      " ",
+      DOT,
+      " legacy median ",
+      p.legacyMedianUs,
+      "µs ",
+      DOT,
+      " resurrected median ",
+      p.resurrectedMedianUs,
+      "µs"
+    ] })
+  ] }) });
+}
+const STATUS_COLOR = { pending: "#6b7280", running: "#8b5cf6", done: "#10b981", warn: "#f59e0b", failed: "#ef4444" };
+const STATUS_TEXT = { pending: "pending", running: "running", done: "done", warn: "needs attention", failed: "failed" };
+function HandoffBar({ stages }) {
+  return /* @__PURE__ */ jsx("div", { className: "mt-4 grid gap-2 grid-cols-[repeat(auto-fit,minmax(220px,1fr))]", "data-testid": "handoff", "aria-label": "Agent handoff", children: stages.map((st, i) => /* @__PURE__ */ jsxs("div", { className: "rounded-md border border-border p-3 text-xs", style: { borderColor: STATUS_COLOR[st.status] }, "data-stage": st.id, "data-status": st.status, children: [
+    /* @__PURE__ */ jsxs("div", { className: "flex items-center gap-2 mb-1", children: [
+      /* @__PURE__ */ jsx("span", { "aria-hidden": "true", children: i + 1 }),
+      /* @__PURE__ */ jsx("b", { children: st.label }),
+      /* @__PURE__ */ jsx("span", { style: { color: STATUS_COLOR[st.status] }, children: STATUS_TEXT[st.status] }),
+      i < stages.length - 1 && /* @__PURE__ */ jsx("span", { "aria-hidden": "true", className: "ml-auto text-muted", children: "→" })
+    ] }),
+    /* @__PURE__ */ jsx("ul", { className: "space-y-0.5 text-muted", children: st.facts.map((f) => /* @__PURE__ */ jsx("li", { children: f }, f)) })
+  ] }, st.id)) });
+}
+const SEVERITY_COLOR = { high: "#ef4444", medium: "#f59e0b", info: "#8b5cf6" };
+function downloadSarif(audit) {
+  const url = URL.createObjectURL(new Blob([sarifFileText(audit.sarif)], { type: "application/sarif+json" }));
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = SARIF_FILE;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 4e3);
+}
+function FindingRow({ f }) {
+  const [open, setOpen] = useState(false);
+  return /* @__PURE__ */ jsxs("li", { children: [
+    /* @__PURE__ */ jsxs(Btn, { onClick: () => setOpen((o) => !o), "aria-expanded": open, title: f.message, children: [
+      f.uri,
+      ":",
+      f.line,
+      " ",
+      f.message
+    ] }),
+    open && /* @__PURE__ */ jsxs("div", { className: "text-xs mt-1 ml-2", children: [
+      /* @__PURE__ */ jsx("pre", { className: "font-mono overflow-auto rounded-md border border-border p-2", children: f.snippet.lines.map((l, i) => `${String(f.snippet.startLine + i).padStart(4, " ")}  ${l}`).join("\n") }),
+      /* @__PURE__ */ jsxs("p", { style: { color: "#10b981" }, children: [
+        "Fix: ",
+        f.fix
+      ] })
+    ] })
+  ] });
+}
+function SarifPanel({ id, source, onSource, audit, onRun }) {
+  const a = audit.state === "ok" ? audit.value : void 0;
+  return /* @__PURE__ */ jsxs("div", { id, className: "text-sm space-y-3", "data-testid": "sarif-panel", children: [
+    /* @__PURE__ */ jsx("p", { className: "text-xs text-muted", children: "Static audit (POST /api/audit-sarif): the Studio parses the code, it never runs it. Rules LAZ001 to LAZ007." }),
+    /* @__PURE__ */ jsxs("div", { className: "flex flex-wrap gap-2 items-center", children: [
+      /* @__PURE__ */ jsxs("select", { value: source, onChange: (e) => onSource(e.target.value), "aria-label": "What to audit", className: "text-xs rounded-md border border-border bg-transparent p-2", children: [
+        /* @__PURE__ */ jsx("option", { value: "specimen", children: "Active specimen" }),
+        SARIF_EXAMPLES.map((ex) => /* @__PURE__ */ jsxs("option", { value: ex, children: [
+          "Example repo: ",
+          ex
+        ] }, ex))
+      ] }),
+      /* @__PURE__ */ jsx(Btn, { onClick: onRun, disabled: audit.state === "running", children: "Run SARIF Audit" }),
+      /* @__PURE__ */ jsxs(Btn, { onClick: () => a !== void 0 && downloadSarif(a), disabled: a === void 0, children: [
+        /* @__PURE__ */ jsx(Download, { size: 14, className: "inline mr-1" }),
+        "Download .sarif"
+      ] })
+    ] }),
+    audit.state === "running" && /* @__PURE__ */ jsx("p", { className: "text-xs text-muted", children: "Auditing..." }),
+    audit.state === "error" && /* @__PURE__ */ jsxs("p", { className: "text-xs", style: RED, children: [
+      "SARIF audit unavailable: ",
+      audit.error
+    ] }),
+    a !== void 0 && /* @__PURE__ */ jsxs("div", { className: "space-y-2", role: "status", children: [
+      /* @__PURE__ */ jsxs("p", { className: "text-xs", children: [
+        a.source.name,
+        ": ",
+        a.total,
+        " finding",
+        a.total === 1 ? "" : "s",
+        " (",
+        a.totals.high,
+        " high, ",
+        a.totals.medium,
+        " medium, ",
+        a.totals.info,
+        " info) ",
+        DOT,
+        " ",
+        a.files,
+        " file",
+        a.files === 1 ? "" : "s",
+        " ",
+        DOT,
+        " migration readiness ",
+        a.readiness,
+        "/100 (grade ",
+        a.grade,
+        ")"
+      ] }),
+      /* @__PURE__ */ jsx("div", { className: "flex flex-wrap gap-2", children: a.byRule.map((r) => /* @__PURE__ */ jsxs(Badge, { title: r.title, children: [
+        r.id,
+        " ",
+        DOT,
+        " ",
+        r.count
+      ] }, r.id)) }),
+      a.total === 0 && /* @__PURE__ */ jsx("p", { className: "text-xs text-muted", children: "No risky patterns found." }),
+      groupFindings(a.findings).map((g) => /* @__PURE__ */ jsxs("div", { "data-severity": g.severity, children: [
+        /* @__PURE__ */ jsxs("h4", { className: "text-xs font-bold", style: { color: SEVERITY_COLOR[g.severity] }, children: [
+          g.label,
+          " (",
+          g.count,
+          ")"
+        ] }),
+        g.rules.map((r) => /* @__PURE__ */ jsxs("div", { className: "ml-2 mb-2", children: [
+          /* @__PURE__ */ jsxs("div", { className: "text-xs text-muted", children: [
+            r.ruleId,
+            " ",
+            DOT,
+            " ",
+            r.ruleName,
+            " (",
+            r.findings.length,
+            ")"
+          ] }),
+          /* @__PURE__ */ jsx("ul", { className: "space-y-1", children: r.findings.map((f) => /* @__PURE__ */ jsx(FindingRow, { f }, `${f.uri}:${f.line}:${f.ruleId}`)) })
+        ] }, r.ruleId))
+      ] }, g.severity))
+    ] })
+  ] });
+}
 function Signature({ report, cert, tamper, onTamper }) {
   if (cert.state === "idle") return null;
   const signed = report.certificate !== void 0;
@@ -752,6 +1142,7 @@ function Signature({ report, cert, tamper, onTamper }) {
 function VerifyResult({
   report,
   naive,
+  perf,
   cert,
   tamper,
   onTamper
@@ -782,6 +1173,7 @@ function VerifyResult({
     ] }),
     !m.ran && /* @__PURE__ */ jsx("p", { className: "text-muted", children: m.reason }),
     /* @__PURE__ */ jsx(NaiveTrap, { naive }),
+    /* @__PURE__ */ jsx(PerfParityBlock, { perf }),
     /* @__PURE__ */ jsx(Signature, { report, cert, tamper, onTamper }),
     /* @__PURE__ */ jsxs("p", { className: "text-muted text-xs", children: [
       "Schema: ",

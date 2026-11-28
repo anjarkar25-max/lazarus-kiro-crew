@@ -13,6 +13,11 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 export const DEFAULT_TARGET = "https://lazarus-yf0a.onrender.com";
 export const DEFAULT_PORT = 4173;
+/**
+ * Studio routes the dashboard calls. The single `/api` proxy rule below forwards all of them (and any future `/api/*`) to the
+ * target, so a route needs no entry here to work; the list documents what the dashboard uses and is what the tests assert.
+ */
+export const PROXIED_API_PATHS = ["/api/scan", "/api/resurrect", "/api/mutation-audit", "/api/compare-naive", "/api/verify-certificate", "/api/perf-parity", "/api/audit-sarif"];
 const repoRoot = nodePath.resolve(nodePath.dirname(fileURLToPath(import.meta.url)), "..");
 const uiDir = nodePath.join(repoRoot, "ui");
 

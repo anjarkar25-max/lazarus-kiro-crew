@@ -30,7 +30,13 @@ code disagree under exact `Object.is`. Report real outputs only. Never run legac
    `{ "legacyCode": "<source>" }`.
 6. For a whole folder, run the static Legacy Risk Report first: `lazarus audit <dir>` (from a checkout:
    `npm run audit -- <dir> [--json]`). It parses files with acorn, never executes them, and recommends the exact
-   `lazarus resurrect` command to run next.
+   `lazarus resurrect` command to run next. Add `--sarif` (with `--out <file>` to write it; from a checkout:
+   `npm run audit -- <dir> --sarif --out lazarus-report.sarif`) for a SARIF 2.1.0 log with rules `LAZ001` to `LAZ007` that GitHub code scanning reads. A
+   `require()` cycle is reported as a finding, and the report lists the cycles it found.
+7. For a pasted snippet or one of the example repositories (`legacy-circular-ledger`, `legacy-invoice-engine`,
+   `legacy-text-pipeline`), call `POST <studio>/api/audit-sarif` with `{ "code": "<source>" }` or `{ "example": "<dir>" }`. It
+   returns the SARIF log, counts per rule id, and every finding with its severity, line, snippet and fix guidance.
+   Group your report by severity (high, medium, info), then by rule id.
 
 ## 2. Resurrect and verify (lazarus-necromancer)
 - **One file:** `npm run resurrect -- ./legacy/money.cjs --out ./resurrected-out`. Useful options:
@@ -48,6 +54,15 @@ code disagree under exact `Object.is`. Report real outputs only. Never run legac
 - **Error-first callbacks:** a Node.js `cb(err, value)` function is converted to `async/await` and both settlements
   (resolved and rejected) are fuzzed. The built-in specimen `legacyReadConfigCb` shows it. The mutation audit and
   `POST /api/compare-naive` apply to synchronous specimens only, so say that they were skipped instead of reporting a score.
+- **Circular CommonJS:** when files `require` each other in a cycle, Lazarus finds the strongly connected components,
+  links them with live bindings and fuzzes the stitched module graph (the built-in example is `legacy-circular-ledger`).
+  Report the cycles as printed.
+- **ES5 idioms:** the idiom lifter rewrites prototype inheritance (`Object.create`, `Parent.call`), `arguments` and
+  `fn.apply` to classes, rest parameters and spread. The built-in specimen `legacySubclassMeter` shows it.
+- **Promise chains:** a `.then().catch()` chain is converted to `async/await` with `try/catch`, and both settlements are
+  fuzzed. The built-in specimen `legacyPromiseChain` shows it. Like error-first callbacks, it skips the mutation audit,
+  the Naive AI trap and Performance Parity: say so instead of reporting a score. `npm run resurrect` and the MCP tool
+  `resurrect_legacy` route both async shapes the same way.
 - Speculative rules (`x | 0` to `Math.trunc(x) || 0`, prototype to class) are rolled back automatically when the
   fuzzer blames them. Explain which rules were kept and which were rolled back.
 

@@ -62,6 +62,19 @@ and the error type is not compared.
   `{ valid, reason, expectedDigest, actualDigest, keyId }`. Report `VERIFIED` only when `valid` is `true`. A one-character
   change to the code must return `valid: false` (`TAMPER DETECTED`). A Studio that sends no signature is `UNSIGNED`.
   `lazarus verify <bundle.zip>` checks an exported `.zip` offline.
+## Performance Parity and the SARIF risk audit (Lazarus V14 to V16)
+- `POST <studio>/api/perf-parity` with `{ "legacyCode", "modernCode", "schema" }` benchmarks both versions inside the
+  sandbox (a bounded micro-benchmark). It returns `ratio` (legacy time / resurrected time, above 1 means the resurrected
+  code is faster), `legacyMedianUs`, `resurrectedMedianUs` and `verdict` (`faster`, `parity` or `slower`), or
+  `{ "skipped": true, "reason" }`. Report the numbers as returned and call the result a measurement, not a guarantee.
+  It applies to synchronous specimens: for `legacyReadConfigCb` and `legacyPromiseChain` (converted to `async/await`),
+  say it was skipped.
+- `POST <studio>/api/audit-sarif` (or `lazarus audit <dir> --sarif <file>`) is the static counterpart: SARIF 2.1.0 with
+  rules `LAZ001` to `LAZ007`. Use it to point the proof at the riskiest files first, including `require()` cycles
+  (circular CommonJS is resolved with live bindings, then fuzzed as one graph). It never executes the code.
+- For `legacySubclassMeter` (ES5 prototype inheritance and `arguments.apply`) and `legacyPromiseChain`, the exact
+  `Object.is` parity and `tsc --strict` gates apply as for any specimen; the mutation audit applies to the first only.
+
 ## tsc --strict gate and approval
 - Approve a PR export only when all three hold: parity is proven, Lazarus reports `tsc --strict: 0 errors`, and every
   mutant is killed or explained.

@@ -24,4 +24,21 @@ export const SPECIMENS: ReadonlyArray<Specimen & { readonly id: string; readonly
     schema: { text: "string" },
     note: "Node.js error-first callback (cb(err, config)) becomes async/await; both the resolved and the rejected settlements are fuzzed. The mutation audit and the Naive AI trap apply to synchronous specimens only.",
   },
+
+  {
+    id: "legacySubclassMeter",
+    label: "legacySubclassMeter",
+    name: "legacySubclassMeter",
+    code: "// ES5 inheritance meter: Object.create + Parent.call + scope-safe constructor, arguments and apply\nfunction Meter(unit) {\n  if (!(this instanceof Meter)) return new Meter(unit);\n  this.unit = unit;\n  this.readings = [];\n}\nMeter.prototype.record = function () {\n  var values = Array.prototype.slice.call(arguments);\n  for (var i = 0; i \u003c values.length; i++) {\n    this.readings.push(values[i]);\n  }\n  return this;\n};\nMeter.prototype.total = function () {\n  var sum = 0;\n  for (var i = 0; i \u003c this.readings.length; i++) {\n    sum += this.readings[i];\n  }\n  return sum;\n};\nfunction ScaledMeter(unit, factor) {\n  if (!(this instanceof ScaledMeter)) return new ScaledMeter(unit, factor);\n  Meter.call(this, unit);\n  this.factor = factor;\n}\nScaledMeter.prototype = Object.create(Meter.prototype);\nScaledMeter.prototype.constructor = ScaledMeter;\nScaledMeter.prototype.scaled = function () {\n  return this.total() * this.factor;\n};\nfunction peak() {\n  return Math.max.apply(null, Array.prototype.slice.call(arguments));\n}\nvar meter = new ScaledMeter(\"kWh\", factor);\nmeter.record(a, b, a + b);\npeak(meter.scaled(), meter.total(), a);",
+    schema: { factor: "integer", a: "integer", b: "integer" },
+    note: "ES5 prototype inheritance (Object.create, Parent.call) and arguments.apply: the idiom lifter rewrites them to a class, rest parameters and spread, and the fuzzer proves exact Object.is parity.",
+  },
+  {
+    id: "legacyPromiseChain",
+    label: "legacyPromiseChain",
+    name: "legacyPromiseChain",
+    code: "// Legacy Promise chain (ES2015 era): load a level, format it, and recover from a range error with .catch\nfunction loadLevel(raw) {\n  return new Promise(function (resolve, reject) {\n    var level = parseInt(raw, 10);\n    if (isNaN(level)) reject(new TypeError(\"Level must be a number: \" + raw));\n    else if (level \u003c 0 || level \u003e 100) reject(new RangeError(\"Level out of range: \" + level));\n    else setTimeout(function () { resolve(level); }, 0);\n  });\n}\n\nfunction legacyPromiseChain(text) {\n  if (typeof text !== \"string\") return Promise.reject(new TypeError(\"Level must be a string\"));\n  return loadLevel(text)\n    .then(function (level) {\n      return { level: level, band: level \u003e= 50 ? \"high\" : \"low\" };\n    })\n    .catch(function (err) {\n      if (err instanceof RangeError) return { level: 100, band: \"clamped\" };\n      throw err;\n    });\n}\n\nmodule.exports = legacyPromiseChain;",
+    schema: { text: "string" },
+    note: "A .then().catch() Promise chain becomes async/await with try/catch; both the resolved and the rejected settlements are fuzzed. The mutation audit, the Naive AI trap and Performance Parity apply to synchronous specimens only.",
+  },
 ];

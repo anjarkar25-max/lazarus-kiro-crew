@@ -4,7 +4,7 @@ import type { AddressInfo } from "node:net";
 import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { compareNaive, testTamper, verifySpecimen } from "../ui/src/lazarus-client.js";
+import { auditSarif, compareNaive, handoffOf, perfParity, testTamper, verifySpecimen } from "../ui/src/lazarus-client.js";
 
 // The local browser preview (`npm run preview`) is dev-only: these tests pin that it works and that it never leaks into the
 // installed app.
@@ -15,6 +15,7 @@ const readJson = (rel: string): Record<string, unknown> => JSON.parse(read(rel))
 interface PreviewModule {
   DEFAULT_TARGET: string;
   DEFAULT_PORT: number;
+  PROXIED_API_PATHS: string[];
   normalizeTarget(raw: unknown): string;
   createPreviewServer(options: { port?: number; target?: string; host?: string }): Promise<{ url: string; port: number; target: string; close(): Promise<void> }>;
 }
@@ -37,6 +38,12 @@ function fakeStudio(): Promise<{ server: http.Server; origin: string; hits: stri
       if (req.url === "/api/scan") return json(200, { parsed: true, schema: { n: "integer" } });
       if (req.url === "/api/mutation-audit") return json(200, { totalMutants: 4, killed: 4, survived: 0, killRatePercent: 100, baselineVerified: true });
       if (req.url === "/api/compare-naive") return json(200, { naiveCode: "Math.floor(n / 2)", rewrites: [{ rule: "bitor0-floor", why: "w", before: "b", after: "a" }], passed: false, totalRuns: 100, counterexample: { input: "n = -3", legacyOutput: "-1", naiveOutput: "-2", reason: "mismatch" } });
+      if (req.url === "/api/perf-parity") return json(200, { iterations: 2048, legacyMedianUs: 3.8, resurrectedMedianUs: 3.4, legacyOpsPerSec: 1, resurrectedOpsPerSec: 2, ratio: 1.12, verdict: "faster", inputs: 16, elapsedMs: 100, budgetMs: 136, echo: JSON.parse(body || "{}") });
+      if (req.url === "/api/audit-sarif") {
+        const sent = JSON.parse(body) as { code?: string; example?: string };
+        if (sent.example !== undefined && sent.example !== "legacy-circular-ledger") return json(404, { error: `Unknown example "${sent.example}"` });
+        return json(200, { source: { kind: sent.example !== undefined ? "example" : "code", name: sent.example ?? "specimen.js" }, sarif: { version: "2.1.0", runs: [{ results: [] }] }, summary: { directory: ".", files: 1, readiness: 80, grade: "B", totals: { high: 1, medium: 0, info: 0 }, total: 1, byRule: [{ id: "LAZ001", name: "n", title: "Int32 truncation", level: "error", count: 1 }], entry: null, cycles: [] }, findings: [{ ruleId: "LAZ001", ruleName: "Int32 truncation", level: "error", severity: "high", uri: "specimen.js", line: 1, message: "x | 0", fix: "Guard the range.", snippet: { startLine: 1, lines: ["var y = n | 0;"] } }] });
+      }
       if (req.url === "/api/verify-certificate") {
         const sent = JSON.parse(body) as { resurrectedCode: string };
         const valid = sent.resurrectedCode === RESULT.modernCode;
@@ -115,6 +122,22 @@ describe("preview harness: mock SDK matches the SDK declarations the app compile
   });
 });
 
+describe("preview harness: V17 files stay isolated from the shipped app", () => {
+  it("keeps preview and mock code out of ui/src and ui/dist, which still call the V14 and V16 routes", () => {
+    const bundle = read("ui/dist/index.mjs");
+    const client = read("ui/src/lazarus-client.ts");
+    const appSrc = read("ui/src/App.tsx");
+    for (const s of ["/api/perf-parity", "/api/audit-sarif"]) {
+      expect(bundle, s).toContain(s);
+      expect(client, s).toContain(s);
+    }
+    for (const text of [bundle, client, appSrc]) for (const s of ["mock-sdk", "mock-ui", "scripts/preview", "PROXIED_API_PATHS", "/__preview"]) expect(text, s).not.toContain(s);
+    const script = read("scripts/preview.mjs");
+    expect(script).toContain('proxy: { "/health": proxy, "/api": proxy }');
+    expect(script).toContain("/api/perf-parity");
+    expect(script).toContain("/api/audit-sarif");
+  });
+});
 describe("preview harness: live server (Vite dev server + proxy) against a fake Studio", () => {
   let studio: Awaited<ReturnType<typeof fakeStudio>>;
   let app: Awaited<ReturnType<PreviewModule["createPreviewServer"]>>;
@@ -170,6 +193,42 @@ describe("preview harness: live server (Vite dev server + proxy) against a fake 
     const tamper = await testTamper(app.url, report.certificate as NonNullable<typeof report.certificate>, report.modernCode);
     expect(tamper.detected).toBe(true);
     expect(studio.hits).toEqual(expect.arrayContaining(["POST /api/resurrect", "POST /api/mutation-audit", "POST /api/compare-naive", "POST /api/verify-certificate"]));
+  });
+  it("forwards /api/perf-parity and /api/audit-sarif (and every dashboard route) to the Studio target", async () => {
+    expect(preview.PROXIED_API_PATHS).toEqual(["/api/scan", "/api/resurrect", "/api/mutation-audit", "/api/compare-naive", "/api/verify-certificate", "/api/perf-parity", "/api/audit-sarif"]);
+    const before = studio.hits.length;
+    const perf = await perfParity(app.url, { legacyCode: "var h = (n / 2) | 0; h;", modernCode: "Math.trunc(n / 2) || 0", schema: { n: "integer" } });
+    expect(perf).toMatchObject({ skipped: false, ratio: 1.12, verdict: "faster", legacyMedianUs: 3.8, resurrectedMedianUs: 3.4 });
+    const raw = await fetch(`${app.url}/api/perf-parity`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ legacyCode: "a", modernCode: "b" }) });
+    expect(((await raw.json()) as { echo: unknown }).echo).toEqual({ legacyCode: "a", modernCode: "b" });
+    const audit = await auditSarif(app.url, { example: "legacy-circular-ledger" });
+    expect(audit).toMatchObject({ source: { kind: "example", name: "legacy-circular-ledger" }, total: 1, findings: [{ ruleId: "LAZ001", fix: "Guard the range." }] });
+    expect((await auditSarif(app.url, { code: "var y = n | 0;" })).source).toEqual({ kind: "code", name: "specimen.js" });
+    await expect(auditSarif(app.url, { example: "nope" })).rejects.toThrow(/Unknown example/);
+    const hits = studio.hits.slice(before);
+    expect(hits.filter((h) => h === "POST /api/perf-parity")).toHaveLength(2);
+    expect(hits.filter((h) => h === "POST /api/audit-sarif")).toHaveLength(3);
+  });
+  it("drives the whole Mission Control flow through the preview origin and ends with an all-done 3-agent handoff", async () => {
+    const code = "var half = (n / 2) | 0; half;";
+    let reached: "scan" | "resurrect" | "audit" | "done" | null = null;
+    const report = await verifySpecimen(app.url, { name: "half", code }, { onStep: (s) => (reached = s) });
+    const perf = await perfParity(app.url, { legacyCode: code, modernCode: report.modernCode });
+    const naive = await compareNaive(app.url, { name: "half", code });
+    expect(report.certificate).toBeDefined();
+    const stages = handoffOf({
+      started: true,
+      busy: false,
+      reached,
+      error: "",
+      report,
+      naive: { state: "ok", value: naive },
+      perf: { state: "ok", value: perf },
+      cert: { state: "ok", value: { valid: true, reason: "verified", expectedDigest: "e", actualDigest: "e", keyId: "k1" } },
+      tamper: { state: "idle" },
+    });
+    expect(stages.map((s) => `${s.label}:${s.status}`)).toEqual(["Archaeologist:done", "Necromancer:done", "Exorcist:done"]);
+    expect(stages[2]?.facts).toEqual(expect.arrayContaining(["Object.is parity: PROVEN (10 fuzz runs)", "Mutants killed: 4/4 (100%)", "Perf Parity: 1.12x \u00b7 3.4\u00b5s vs 3.8\u00b5s (faster)", "Ed25519: VERIFIED"]));
   });
   it("refuses to start for an invalid target", async () => {
     await expect(preview.createPreviewServer({ port: 0, target: "http://lazarus.example" })).rejects.toThrow(/https/);

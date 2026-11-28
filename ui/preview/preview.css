@@ -84,3 +84,14 @@ pre { background: #060a12; }
 .text-xs { font-size: 0.75rem; }
 .underline { text-decoration: underline; }
 .w-full { width: 100%; }
+/* V17 Mission Control utilities (handoff bar, SARIF panel) */
+.font-bold { font-weight: 700; }
+.grid-cols-\[repeat\(auto-fit\,minmax\(220px\,1fr\)\)\] { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+.mb-1 { margin-bottom: 0.25rem; }
+.mb-2 { margin-bottom: 0.5rem; }
+.mt-1 { margin-top: 0.25rem; }
+.ml-2 { margin-left: 0.5rem; }
+.ml-auto { margin-left: auto; }
+.p-2 { padding: 0.5rem; }
+.space-y-0\.5 > :not([hidden]) ~ :not([hidden]) { margin-top: 0.125rem; }
+.space-y-3 > :not([hidden]) ~ :not([hidden]) { margin-top: 0.75rem; }

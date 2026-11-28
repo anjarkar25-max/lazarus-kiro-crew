@@ -40,6 +40,15 @@ Kiro Crew Gateway ──loads──> app.json ──registers──> agents/ · 
 - `ui/vite.config.ts` builds one ESM file, `ui/dist/index.mjs`, with the host modules external. The bundle is
   committed because Kiro Crew loads it as is.
 
+### Mission Control (V17)
+
+After **Verify live on Lazarus Studio** the dashboard shows a three-step handoff (Archaeologist, Necromancer, Exorcist) with
+the facts each stage produced: AST scan, rules applied and rolled back, `Object.is` parity, mutants killed, Performance Parity
+(`POST /api/perf-parity`), the Naive AI trap and the Ed25519 status. The **SARIF 2.1.0 Risk Audit** section runs
+`POST /api/audit-sarif` on the active specimen or an example repository and saves `lazarus-crew-audit.sarif`. Five built-in
+specimens: `stringHash32`, `legacy-int-halve`, `legacyReadConfigCb`, `legacySubclassMeter`, `legacyPromiseChain`.
+Performance Parity needs a Studio with V14 and the SARIF audit needs V16; an older Studio is reported as such.
+
 ### Local browser preview (dev only)
 ```bash
 npm install            # react and react-dom are root devDependencies used only by the preview

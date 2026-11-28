@@ -18,7 +18,7 @@ export class StudioError extends Error {
 }
 
 export const DEFAULT_STUDIO_URL = "https://lazarus-yf0a.onrender.com";
-export const TIMEOUTS = { health: 5_000, scan: 10_000, resurrect: 60_000, audit: 45_000, naive: 45_000, certificate: 10_000 } as const;
+export const TIMEOUTS = { health: 5_000, scan: 10_000, resurrect: 60_000, audit: 45_000, naive: 45_000, certificate: 10_000, perf: 20_000, sarif: 25_000 } as const;
 export const MAX_SPECIMEN_CHARS = 64_000;
 export const MAX_LINK_CHARS = 4096;
 
@@ -180,12 +180,31 @@ export interface VerifyReport {
   readonly modernCode: string;
   /** The Ed25519 signature block of the Resurrection Certificate, when the Studio (V13 or later) sent one. */
   readonly certificate?: CertificateSignature;
-  /** The specimen was an error-first callback converted to async/await (the Studio reports `asyncCallback`). */
+  /** The specimen was an error-first callback or Promise chain converted to async/await (the Studio reports `asyncCallback`). */
   readonly asyncCallback?: boolean;
+  /** The AST rules the Studio kept and rolled back (Rule Blame), when it reported them (V15 or later). */
+  readonly rules?: RuleSummary;
+}
+
+export interface RuleSummary {
+  readonly applied: readonly string[];
+  readonly rolledBack: readonly string[];
+}
+/** Rule names from `result.ruleBlame` (V15): kept rules and the ones the Exorcist rolled back. Undefined when absent. */
+export function readRules(v: unknown): RuleSummary | undefined {
+  if (!Array.isArray(v)) return undefined;
+  const applied: string[] = [];
+  const rolledBack: string[] = [];
+  for (const e of v) {
+    if (!isRecord(e) || typeof e["rule"] !== "string") continue;
+    if (e["status"] === "applied" && !applied.includes(e["rule"])) applied.push(e["rule"]);
+    else if (e["status"] === "rolled-back" && !rolledBack.includes(e["rule"])) rolledBack.push(e["rule"]);
+  }
+  return { applied, rolledBack };
 }
 
 const KINDS: readonly string[] = ["integer", "number", "string", "boolean", "json"];
-const isFlatSchema = (v: unknown): v is FlatSchema => isRecord(v) && Object.values(v).every((k) => typeof k === "string" && KINDS.includes(k));
+export const isFlatSchema = (v: unknown): v is FlatSchema => isRecord(v) && Object.values(v).every((k) => typeof k === "string" && KINDS.includes(k));
 
 /** Reads a server-sent event stream and returns the first `result` frame; `error` frames and missing results throw. */
 export async function readResurrectStream(response: Response, signal?: AbortSignal): Promise<Record<string, unknown>> {
@@ -281,6 +300,7 @@ export async function verifySpecimen(rawUrl: unknown, specimen: Specimen, opts: 
 
   const signature = isRecord(result["certificate"]) ? readSignature(result["certificate"]["signature"]) : undefined;
   const asyncCallback = isRecord(result["asyncCallback"]);
+  const rules = readRules(result["ruleBlame"]);
   let mutation: MutationSummary;
   if (!success) {
     mutation = { ran: false, reason: "Parity was not proven, so there is no verified code to attack." };
@@ -321,6 +341,7 @@ export async function verifySpecimen(rawUrl: unknown, specimen: Specimen, opts: 
     modernCode,
     ...(signature !== undefined ? { certificate: signature } : {}),
     ...(asyncCallback ? { asyncCallback: true } : {}),
+    ...(rules !== undefined ? { rules } : {}),
   };
 }
 
@@ -435,7 +456,255 @@ export async function testTamper(rawUrl: unknown, signature: CertificateSignatur
   const intact = await verifyCertificate(rawUrl, { signature, resurrectedCode }, opts);
   const tampered = await verifyCertificate(rawUrl, { signature, resurrectedCode: flipOneChar(resurrectedCode) }, opts);
   return { intact, tampered, detected: intact.valid && !tampered.valid };
-}// ---------------------------------------------------------------------------
+}
+// ---------------------------------------------------------------------------
+// Lazarus V14: runtime Performance Parity (POST /api/perf-parity)
+// ---------------------------------------------------------------------------
+export type PerfVerdict = "faster" | "parity" | "slower";
+export type PerfParity =
+  | {
+      readonly skipped: false;
+      /** legacy time / resurrected time per call: above 1 means the resurrected code is faster. */
+      readonly ratio: number;
+      readonly legacyMedianUs: number;
+      readonly resurrectedMedianUs: number;
+      readonly verdict: PerfVerdict;
+      readonly iterations: number;
+      readonly inputs: number;
+    }
+  | { readonly skipped: true; readonly reason: string };
+const PERF_VERDICTS: readonly string[] = ["faster", "parity", "slower"];
+const finite = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+/** Benchmarks the legacy code against the resurrected code in the Studio's sandbox. A skip is a result, not an error. */
+export async function perfParity(rawUrl: unknown, input: { readonly legacyCode: string; readonly modernCode: string; readonly schema?: FlatSchema }, opts: CallOptions = {}): Promise<PerfParity> {
+  const base = normalizeStudioUrl(rawUrl);
+  if (input.legacyCode.trim() === "" || input.modernCode.trim() === "") throw new StudioError("invalid-input", "Performance Parity needs the legacy code and the resurrected code.");
+  if (input.legacyCode.length > MAX_SPECIMEN_CHARS || input.modernCode.length > MAX_SPECIMEN_CHARS) throw new StudioError("invalid-input", `The code is longer than the ${MAX_SPECIMEN_CHARS} characters the Studio accepts.`);
+  const body = { legacyCode: input.legacyCode, modernCode: input.modernCode, ...(input.schema !== undefined ? { schema: input.schema } : {}) };
+  const data = await postJson(base, "/api/perf-parity", body, TIMEOUTS.perf, "Performance Parity", opts);
+  if (!isRecord(data)) throw new StudioError("protocol", "Performance Parity: unexpected answer");
+  if (data["skipped"] === true) return { skipped: true, reason: str(data["reason"], "The Studio skipped the benchmark.") };
+  if (!finite(data["ratio"]) || !finite(data["legacyMedianUs"]) || !finite(data["resurrectedMedianUs"]) || typeof data["verdict"] !== "string" || !PERF_VERDICTS.includes(data["verdict"])) {
+    throw new StudioError("protocol", "Performance Parity: the answer has no ratio, medians or verdict");
+  }
+  return {
+    skipped: false,
+    ratio: data["ratio"],
+    legacyMedianUs: data["legacyMedianUs"],
+    resurrectedMedianUs: data["resurrectedMedianUs"],
+    verdict: data["verdict"] as PerfVerdict,
+    iterations: finite(data["iterations"]) ? data["iterations"] : 0,
+    inputs: finite(data["inputs"]) ? data["inputs"] : 0,
+  };
+}
+/** `1.12x · 3.4µs vs 3.8µs` (ratio, resurrected time vs legacy time per call). */
+export function perfLabel(p: Extract<PerfParity, { skipped: false }>): string {
+  const us = (n: number): string => `${n >= 100 ? n.toFixed(0) : n >= 1 ? n.toFixed(1) : n.toFixed(2)}\u00b5s`;
+  return `${p.ratio.toFixed(2)}x \u00b7 ${us(p.resurrectedMedianUs)} vs ${us(p.legacyMedianUs)}`;
+}
+
+// ---------------------------------------------------------------------------
+// Lazarus V16: SARIF 2.1.0 Risk Audit (POST /api/audit-sarif)
+// ---------------------------------------------------------------------------
+export const SARIF_EXAMPLES = ["legacy-circular-ledger", "legacy-invoice-engine", "legacy-text-pipeline"] as const;
+export type SarifExample = (typeof SARIF_EXAMPLES)[number];
+export const SARIF_FILE = "lazarus-crew-audit.sarif";
+export type SarifSource = { readonly code: string } | { readonly example: string };
+export type FindingSeverity = "high" | "medium" | "info";
+export interface SarifFinding {
+  readonly ruleId: string;
+  readonly ruleName: string;
+  readonly severity: FindingSeverity;
+  readonly uri: string;
+  readonly line: number;
+  readonly message: string;
+  /** Fix guidance for the rule. */
+  readonly fix: string;
+  readonly snippet: { readonly startLine: number; readonly lines: readonly string[] };
+}
+export interface SarifRuleCount {
+  readonly id: string;
+  readonly title: string;
+  readonly severity: FindingSeverity;
+  readonly count: number;
+}
+export interface SarifAudit {
+  readonly source: { readonly kind: "code" | "example"; readonly name: string };
+  readonly findings: readonly SarifFinding[];
+  readonly byRule: readonly SarifRuleCount[];
+  readonly totals: { readonly high: number; readonly medium: number; readonly info: number };
+  readonly total: number;
+  readonly files: number;
+  readonly readiness: number;
+  readonly grade: string;
+  /** The SARIF 2.1.0 log exactly as the Studio sent it. */
+  readonly sarif: Record<string, unknown>;
+}
+const SEVERITIES: readonly string[] = ["high", "medium", "info"];
+const LEVEL_SEVERITY: Record<string, FindingSeverity> = { error: "high", warning: "medium", note: "info" };
+const sev = (v: unknown, level: unknown): FindingSeverity => (typeof v === "string" && SEVERITIES.includes(v) ? (v as FindingSeverity) : (LEVEL_SEVERITY[String(level)] ?? "info"));
+function readFinding(v: unknown): SarifFinding[] {
+  if (!isRecord(v) || typeof v["ruleId"] !== "string" || !isRecord(v["snippet"])) return [];
+  const lines = Array.isArray(v["snippet"]["lines"]) ? v["snippet"]["lines"].filter((l): l is string => typeof l === "string") : [];
+  return [{ ruleId: v["ruleId"], ruleName: str(v["ruleName"]), severity: sev(v["severity"], v["level"]), uri: str(v["uri"], "specimen.js"), line: finite(v["line"]) ? v["line"] : 1, message: str(v["message"]), fix: str(v["fix"]), snippet: { startLine: finite(v["snippet"]["startLine"]) ? v["snippet"]["startLine"] : 1, lines } }];
+}
+/** Runs the Studio's static risk audit (never executes the code) on pasted code or one of the example repos. */
+export async function auditSarif(rawUrl: unknown, source: SarifSource, opts: CallOptions = {}): Promise<SarifAudit> {
+  const base = normalizeStudioUrl(rawUrl);
+  const hasCode = "code" in source;
+  const hasExample = "example" in source;
+  if (hasCode === hasExample) throw new StudioError("invalid-input", "Audit either the specimen code or one example repository.");
+  if ("code" in source) {
+    if (source.code.trim() === "") throw new StudioError("invalid-input", "Paste a legacy snippet or pick a built-in specimen first.");
+    if (source.code.length > MAX_SPECIMEN_CHARS) throw new StudioError("invalid-input", `The snippet is ${source.code.length} characters; the Studio accepts at most ${MAX_SPECIMEN_CHARS}.`);
+  }
+  let data: unknown;
+  try {
+    data = await postJson(base, "/api/audit-sarif", "code" in source ? { code: source.code } : { example: source.example }, TIMEOUTS.sarif, "SARIF audit", opts);
+  } catch (err: unknown) {
+    if (err instanceof StudioError && err.kind === "http" && err.status === 404 && !/example/i.test(err.message)) throw new StudioError("http", "SARIF audit: this Studio has no POST /api/audit-sarif (it needs Lazarus V16).", 404);
+    throw err;
+  }
+  if (!isRecord(data) || !isRecord(data["sarif"]) || !isRecord(data["summary"]) || !Array.isArray(data["findings"]) || !isRecord(data["source"])) throw new StudioError("protocol", "SARIF audit: unexpected answer");
+  const summary = data["summary"];
+  const totals = isRecord(summary["totals"]) ? summary["totals"] : {};
+  const count = (k: string): number => (finite(totals[k]) ? totals[k] : 0);
+  const findings = data["findings"].flatMap(readFinding);
+  const byRule = Array.isArray(summary["byRule"])
+    ? summary["byRule"].flatMap((r: unknown): SarifRuleCount[] => (isRecord(r) && typeof r["id"] === "string" ? [{ id: r["id"], title: str(r["title"], str(r["name"])), severity: sev(undefined, r["level"]), count: finite(r["count"]) ? r["count"] : 0 }] : []))
+    : [];
+  return {
+    source: { kind: data["source"]["kind"] === "example" ? "example" : "code", name: str(data["source"]["name"], "specimen.js") },
+    findings,
+    byRule,
+    totals: { high: count("high"), medium: count("medium"), info: count("info") },
+    total: finite(summary["total"]) ? summary["total"] : findings.length,
+    files: finite(summary["files"]) ? summary["files"] : 0,
+    readiness: finite(summary["readiness"]) ? summary["readiness"] : 0,
+    grade: str(summary["grade"]),
+    sarif: data["sarif"],
+  };
+}
+export interface FindingGroup {
+  readonly severity: FindingSeverity;
+  readonly label: string;
+  readonly count: number;
+  readonly rules: ReadonlyArray<{ readonly ruleId: string; readonly ruleName: string; readonly findings: readonly SarifFinding[] }>;
+}
+const SEVERITY_LABEL: ReadonlyArray<readonly [FindingSeverity, string]> = [
+  ["high", "High \u00b7 error"],
+  ["medium", "Medium \u00b7 warning"],
+  ["info", "Info \u00b7 note"],
+];
+/** Findings grouped by severity (high, medium, info), then by rule id, then by file and line. Empty groups are left out. */
+export function groupFindings(findings: readonly SarifFinding[]): FindingGroup[] {
+  const groups: FindingGroup[] = [];
+  for (const [severity, label] of SEVERITY_LABEL) {
+    const inSeverity = findings.filter((f) => f.severity === severity);
+    if (inSeverity.length === 0) continue;
+    const ids = [...new Set(inSeverity.map((f) => f.ruleId))].sort();
+    groups.push({
+      severity,
+      label,
+      count: inSeverity.length,
+      rules: ids.map((ruleId) => {
+        const items = inSeverity.filter((f) => f.ruleId === ruleId).sort((a, b) => (a.uri === b.uri ? a.line - b.line : a.uri < b.uri ? -1 : 1));
+        return { ruleId, ruleName: items[0]?.ruleName ?? ruleId, findings: items };
+      }),
+    });
+  }
+  return groups;
+}
+/** The text of the downloaded `.sarif` file: the Studio's log, pretty-printed. */
+export function sarifFileText(sarif: Record<string, unknown>): string {
+  return `${JSON.stringify(sarif, null, 2)}\n`;
+}
+// ---------------------------------------------------------------------------
+// Mission Control: the Archaeologist -> Necromancer -> Exorcist handoff, derived from what the runs actually returned
+// ---------------------------------------------------------------------------
+/** A follow-up check that runs after a verification: it can be skipped (with a reason) or fail without hiding the parity result. */
+export type Extra<T> =
+  | { readonly state: "idle" }
+  | { readonly state: "running" }
+  | { readonly state: "ok"; readonly value: T }
+  | { readonly state: "skipped"; readonly reason: string }
+  | { readonly state: "error"; readonly error: string };
+export type StageStatus = "pending" | "running" | "done" | "warn" | "failed";
+export interface HandoffStage {
+  readonly id: "archaeologist" | "necromancer" | "exorcist";
+  readonly label: "Archaeologist" | "Necromancer" | "Exorcist";
+  readonly status: StageStatus;
+  /** Facts the runs produced, one short line each. A check that did not run says so; nothing is invented. */
+  readonly facts: readonly string[];
+}
+export interface HandoffInput {
+  /** A live verification was started (and not reset since). */
+  readonly started: boolean;
+  /** The verification is still running. */
+  readonly busy: boolean;
+  /** The last step the verification reported (kept after a failure, so the failing stage is known). */
+  readonly reached: VerifyStep | null;
+  readonly error: string;
+  readonly report: VerifyReport | null;
+  readonly naive: Extra<NaiveComparison>;
+  readonly perf: Extra<PerfParity>;
+  readonly cert: Extra<CertificateVerdict>;
+  readonly tamper: Extra<TamperTest>;
+}
+const plural = (n: number, one: string, many = `${one}s`): string => `${n} ${n === 1 ? one : many}`;
+/** The three-agent handoff bar: exact status and facts per stage. Pure, so the dashboard and the tests share it. */
+export function handoffOf(input: HandoffInput): HandoffStage[] {
+  const { started, busy, reached, error, report } = input;
+  // Not running any more and no report: the run failed (its error) or was cancelled.
+  const failedNow = !busy && report === null;
+  const why = error !== "" ? error : "Cancelled before a result";
+  const pendingStage = (id: HandoffStage["id"], label: HandoffStage["label"]): HandoffStage => ({ id, label, status: "pending", facts: [] });
+  if (!started) return [pendingStage("archaeologist", "Archaeologist"), pendingStage("necromancer", "Necromancer"), pendingStage("exorcist", "Exorcist")];
+
+  // Archaeologist: POST /api/scan
+  const scanned = reached !== null && reached !== "scan";
+  const archaeologist: HandoffStage = {
+    id: "archaeologist",
+    label: "Archaeologist",
+    status: scanned ? "done" : failedNow ? "failed" : "running",
+    facts: scanned ? ["AST scanned: the snippet parses", ...(report !== undefined && report !== null ? [`fuzz schema ${JSON.stringify(report.schema)}`] : [])] : failedNow ? [why] : ["Scanning (POST /api/scan)"],
+  };
+
+  // Necromancer: POST /api/resurrect
+  let necromancer: HandoffStage;
+  if (!scanned) necromancer = pendingStage("necromancer", "Necromancer");
+  else if (report === null) {
+    const resurrecting = reached === "resurrect";
+    necromancer = { id: "necromancer", label: "Necromancer", status: failedNow && resurrecting ? "failed" : "running", facts: failedNow && resurrecting ? [why] : ["Resurrecting and fuzzing (POST /api/resurrect)"] };
+  } else {
+    const facts = [plural(report.attempts, "attempt"), report.typecheck === undefined ? "tsc --strict: not reported" : `tsc --strict: ${plural(report.typecheck.errorCount, "error")}`];
+    if (report.rules !== undefined) facts.push(`rules applied: ${report.rules.applied.join(", ") || "none"}`, `rules rolled back: ${report.rules.rolledBack.join(", ") || "none"}`);
+    else facts.push("rules applied / rolled back: not reported by this Studio");
+    necromancer = { id: "necromancer", label: "Necromancer", status: report.success ? "done" : "failed", facts };
+  }
+
+  // Exorcist: exact Object.is parity, mutants, Naive AI, Performance Parity, Ed25519
+  let exorcist: HandoffStage;
+  if (report === null) exorcist = pendingStage("exorcist", "Exorcist");
+  else if (!report.success) {
+    exorcist = { id: "exorcist", label: "Exorcist", status: "failed", facts: ["Object.is parity: NOT PROVEN", ...(report.counterexample !== undefined ? [`counterexample: ${report.counterexample}`] : [])] };
+  } else {
+    const m = report.mutation;
+    const { naive, perf, cert, tamper } = input;
+    const facts = [`Object.is parity: PROVEN (${plural(report.fuzzRuns, "fuzz run")})`];
+    facts.push(m.ran ? `Mutants killed: ${m.killed}/${m.total} (${m.killRatePercent}%)` : `Mutants: not run (${m.reason})`);
+    facts.push(naive.state === "ok" ? (naive.value.trap ? "Naive AI trap: caught" : "Naive AI trap: none over the fuzzed domain") : `Naive AI trap: ${naive.state === "skipped" ? `not run (${naive.reason})` : naive.state === "error" ? `unavailable (${naive.error})` : "checking"}`);
+    facts.push(perf.state === "ok" ? (perf.value.skipped ? `Perf Parity: skipped (${perf.value.reason})` : `Perf Parity: ${perfLabel(perf.value)} (${perf.value.verdict})`) : `Perf Parity: ${perf.state === "skipped" ? `not run (${perf.reason})` : perf.state === "error" ? `unavailable (${perf.error})` : "measuring"}`);
+    facts.push(cert.state === "ok" ? (cert.value.valid ? "Ed25519: VERIFIED" : "Ed25519: TAMPER DETECTED") : cert.state === "skipped" ? "Ed25519: UNSIGNED" : cert.state === "error" ? `Ed25519: unavailable (${cert.error})` : "Ed25519: verifying");
+    if (tamper.state === "ok") facts.push(tamper.value.detected ? "1-byte tamper: detected" : "1-byte tamper: NOT detected");
+    const inFlight = busy || [naive, perf, cert].some((e) => e.state === "running" || e.state === "idle");
+    const bad = (cert.state === "ok" && !cert.value.valid) || (m.ran && !m.baselineVerified) || (tamper.state === "ok" && !tamper.value.detected);
+    const warn = (m.ran && m.survived > 0) || cert.state === "skipped" || cert.state === "error" || naive.state === "error" || perf.state === "error" || (perf.state === "ok" && !perf.value.skipped && perf.value.verdict === "slower");
+    exorcist = { id: "exorcist", label: "Exorcist", status: inFlight ? "running" : bad ? "failed" : warn ? "warn" : "done", facts };
+  }
+  return [archaeologist, necromancer, exorcist];
+}
+// ---------------------------------------------------------------------------
 // "Open in Lazarus Studio": the Studio's #specimen= lab link (same encoding as its Copy Lab Link button)
 // ---------------------------------------------------------------------------
 /** `<studio>/#specimen=<base64url UTF-8 JSON>`, or undefined when the URL is invalid or the link would exceed 4 KB. */

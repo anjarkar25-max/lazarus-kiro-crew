@@ -1,20 +1,36 @@
 import { useAppApi, useAppEvents, useAppInfo, useChatLauncher, useNotify } from "@kirocrew/app-sdk";
 import { Badge, Btn, Card, CardTitle, EmptyState, Input, PageHeader, StatCard } from "@kirocrew/app-sdk/ui";
-import { Activity, CalendarClock, Send, ShieldCheck, Zap } from "lucide-react";
+import { Activity, CalendarClock, ChevronDown, ChevronRight, Download, Send, ShieldCheck, Zap } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   DEFAULT_STUDIO_URL,
+  SARIF_EXAMPLES,
+  SARIF_FILE,
   StudioError,
+  auditSarif,
   checkStudio,
   compareNaive,
+  groupFindings,
+  handoffOf,
+  isFlatSchema,
   normalizeStudioUrl,
+  perfLabel,
+  perfParity,
+  sarifFileText,
   studioLabLink,
   testTamper,
   verifyCertificate,
   verifySpecimen,
   type CertificateVerdict,
+  type Extra,
+  type FindingSeverity,
   type FlatSchema,
+  type HandoffStage,
   type NaiveComparison,
+  type PerfParity,
+  type SarifAudit,
+  type SarifFinding,
+  type StageStatus,
   type StudioHealth,
   type TamperTest,
   type VerifyReport,
@@ -74,13 +90,6 @@ function readCron(data: unknown): CronView {
 
 type Load<T> = { readonly state: "loading" } | { readonly state: "ok"; readonly value: T } | { readonly state: "error"; readonly error: string };
 
-/** A follow-up check that runs after a verification: it can be skipped (with a reason) or fail without hiding the parity result. */
-type Extra<T> =
-  | { readonly state: "idle" }
-  | { readonly state: "running" }
-  | { readonly state: "ok"; readonly value: T }
-  | { readonly state: "skipped"; readonly reason: string }
-  | { readonly state: "error"; readonly error: string };
 const IDLE = { state: "idle" } as const;
 const STEP_LABEL: Record<VerifyStep, string> = { scan: "Scanning (POST /api/scan)", resurrect: "Resurrecting + fuzzing (POST /api/resurrect)", audit: "Mutation audit (POST /api/mutation-audit)", done: "Done" };
 
@@ -108,6 +117,13 @@ export default function LazarusCrewPage() {
   const [naive, setNaive] = useState<Extra<NaiveComparison>>(IDLE);
   const [cert, setCert] = useState<Extra<CertificateVerdict>>(IDLE);
   const [tamper, setTamper] = useState<Extra<TamperTest>>(IDLE);
+  const [perf, setPerf] = useState<Extra<PerfParity>>(IDLE);
+  const [started, setStarted] = useState(false);
+  const [reached, setReached] = useState<VerifyStep | null>(null);
+  const [sarifOpen, setSarifOpen] = useState(false);
+  const [sarifSource, setSarifSource] = useState<string>("specimen");
+  const [sarif, setSarif] = useState<Extra<SarifAudit>>(IDLE);
+  const sarifRef = useRef<AbortController | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const extrasRef = useRef<AbortController | null>(null);
 
@@ -154,6 +170,7 @@ export default function LazarusCrewPage() {
       healthSeq.current++;
       abortRef.current?.abort();
       extrasRef.current?.abort();
+      sarifRef.current?.abort();
     };
   }, [refreshHealth]);
 
@@ -196,8 +213,11 @@ export default function LazarusCrewPage() {
     setReport(null);
     setVerifyError("");
     setNaive(IDLE);
+    setPerf(IDLE);
     setCert(IDLE);
     setTamper(IDLE);
+    setStarted(false);
+    setReached(null);
   }
   /** Naive AI trap and Ed25519 verification: separate Studio calls that follow a successful verification. */
   async function runExtras(r: VerifyReport, url: string): Promise<void> {
@@ -214,6 +234,16 @@ export default function LazarusCrewPage() {
         if (live()) setNaive({ state: "ok", value });
       } catch (err: unknown) {
         if (live()) setNaive({ state: "error", error: errorText(err) });
+      }
+    }
+    if (r.asyncCallback === true) setPerf({ state: "skipped", reason: "Error-first callback and Promise-chain specimens settle asynchronously: Performance Parity covers synchronous specimens." });
+    else {
+      setPerf({ state: "running" });
+      try {
+        const value = await perfParity(url, { legacyCode: code, modernCode: r.modernCode, ...(isFlatSchema(r.schema) ? { schema: r.schema } : {}) }, { signal: ctl.signal });
+        if (live()) setPerf({ state: "ok", value });
+      } catch (err: unknown) {
+        if (live()) setPerf({ state: "error", error: errorText(err) });
       }
     }
     if (r.certificate === undefined) {
@@ -259,8 +289,19 @@ export default function LazarusCrewPage() {
     const ctl = new AbortController();
     abortRef.current = ctl;
     resetResults();
+    setStarted(true);
     try {
-      const r = await verifySpecimen(config.lazarusStudioUrl, { name, code, ...(schema !== undefined ? { schema } : {}) }, { signal: ctl.signal, onStep: setStep });
+      const r = await verifySpecimen(
+        config.lazarusStudioUrl,
+        { name, code, ...(schema !== undefined ? { schema } : {}) },
+        {
+          signal: ctl.signal,
+          onStep: (s) => {
+            setStep(s);
+            setReached(s);
+          },
+        }
+      );
       if (ctl.signal.aborted) return;
       setReport(r);
       notify(r.success ? `Parity proven for ${r.name}` : `Parity NOT proven for ${r.name}`);
@@ -276,7 +317,21 @@ export default function LazarusCrewPage() {
     }
   }
 
+  async function runSarif(): Promise<void> {
+    sarifRef.current?.abort();
+    const ctl = new AbortController();
+    sarifRef.current = ctl;
+    setSarif({ state: "running" });
+    try {
+      const value = await auditSarif(config.lazarusStudioUrl, sarifSource === "specimen" ? { code } : { example: sarifSource }, { signal: ctl.signal });
+      if (!ctl.signal.aborted) setSarif({ state: "ok", value });
+    } catch (err: unknown) {
+      if (!ctl.signal.aborted) setSarif({ state: "error", error: errorText(err) });
+    }
+  }
+
   const busy = step !== null;
+  const stages = handoffOf({ started, busy, reached, error: verifyError, report, naive, perf, cert, tamper });
   const link = studioLabLink(config.lazarusStudioUrl, { name, code });
   const statusValue = status.state === "loading" ? "..." : status.state === "error" ? "Unavailable" : "Online";
   const statusDetail =
@@ -363,7 +418,18 @@ export default function LazarusCrewPage() {
               {verifyError}
             </p>
           )}
-          {report !== null && <VerifyResult report={report} naive={naive} cert={cert} tamper={tamper} onTamper={() => void runTamper()} />}
+          {started && <HandoffBar stages={stages} />}
+          {report !== null && <VerifyResult report={report} naive={naive} perf={perf} cert={cert} tamper={tamper} onTamper={() => void runTamper()} />}
+        </Card>
+
+        <Card className="mb-6">
+          <CardTitle>
+            <Btn onClick={() => setSarifOpen((o) => !o)} aria-expanded={sarifOpen} aria-controls="sarif-panel">
+              {sarifOpen ? <ChevronDown size={14} className="inline mr-1" /> : <ChevronRight size={14} className="inline mr-1" />}
+              SARIF 2.1.0 Risk Audit
+            </Btn>
+          </CardTitle>
+          {sarifOpen && <SarifPanel id="sarif-panel" source={sarifSource} onSource={setSarifSource} audit={sarif} onRun={() => void runSarif()} />}
         </Card>
 
         <div className="grid gap-3.5 grid-cols-[repeat(auto-fit,minmax(320px,1fr))]">
@@ -462,6 +528,143 @@ function NaiveTrap({ naive }: { naive: Extra<NaiveComparison> }) {
     </div>
   );
 }
+function PerfParityBlock({ perf }: { perf: Extra<PerfParity> }) {
+  if (perf.state === "idle") return null;
+  if (perf.state === "running") return <p className="text-xs text-muted">Performance Parity (POST /api/perf-parity)...</p>;
+  if (perf.state === "skipped") return <p className="text-muted text-xs">Performance Parity not run: {perf.reason}</p>;
+  if (perf.state === "error") return <p className="text-xs" style={RED}>Performance Parity unavailable: {perf.error}</p>;
+  const p = perf.value;
+  if (p.skipped) return <p className="text-muted text-xs">Performance Parity skipped by the Studio: {p.reason}</p>;
+  return (
+    <div className="text-xs space-y-1" data-testid="perf-parity">
+      <div className="flex flex-wrap gap-2">
+        <Badge title="legacy time / resurrected time per call; above 1 the resurrected code is faster">Perf Parity: {perfLabel(p)}</Badge>
+        <Badge>verdict: {p.verdict}</Badge>
+        <Badge>
+          ratio {p.ratio.toFixed(2)} {DOT} legacy median {p.legacyMedianUs}µs {DOT} resurrected median {p.resurrectedMedianUs}µs
+        </Badge>
+      </div>
+    </div>
+  );
+}
+const STATUS_COLOR: Record<StageStatus, string> = { pending: "#6b7280", running: "#8b5cf6", done: "#10b981", warn: "#f59e0b", failed: "#ef4444" };
+const STATUS_TEXT: Record<StageStatus, string> = { pending: "pending", running: "running", done: "done", warn: "needs attention", failed: "failed" };
+/** Archaeologist -> Necromancer -> Exorcist, with the facts each stage produced. */
+function HandoffBar({ stages }: { stages: readonly HandoffStage[] }) {
+  return (
+    <div className="mt-4 grid gap-2 grid-cols-[repeat(auto-fit,minmax(220px,1fr))]" data-testid="handoff" aria-label="Agent handoff">
+      {stages.map((st, i) => (
+        <div key={st.id} className="rounded-md border border-border p-3 text-xs" style={{ borderColor: STATUS_COLOR[st.status] }} data-stage={st.id} data-status={st.status}>
+          <div className="flex items-center gap-2 mb-1">
+            <span aria-hidden="true">{i + 1}</span>
+            <b>{st.label}</b>
+            <span style={{ color: STATUS_COLOR[st.status] }}>{STATUS_TEXT[st.status]}</span>
+            {i < stages.length - 1 && <span aria-hidden="true" className="ml-auto text-muted">→</span>}
+          </div>
+          <ul className="space-y-0.5 text-muted">
+            {st.facts.map((f) => (
+              <li key={f}>{f}</li>
+            ))}
+          </ul>
+        </div>
+      ))}
+    </div>
+  );
+}
+const SEVERITY_COLOR: Record<FindingSeverity, string> = { high: "#ef4444", medium: "#f59e0b", info: "#8b5cf6" };
+function downloadSarif(audit: SarifAudit): void {
+  const url = URL.createObjectURL(new Blob([sarifFileText(audit.sarif)], { type: "application/sarif+json" }));
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = SARIF_FILE;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
+}
+function FindingRow({ f }: { f: SarifFinding }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <li>
+      <Btn onClick={() => setOpen((o) => !o)} aria-expanded={open} title={f.message}>
+        {f.uri}:{f.line} {f.message}
+      </Btn>
+      {open && (
+        <div className="text-xs mt-1 ml-2">
+          <pre className="font-mono overflow-auto rounded-md border border-border p-2">
+            {f.snippet.lines.map((l, i) => `${String(f.snippet.startLine + i).padStart(4, " ")}  ${l}`).join("\n")}
+          </pre>
+          <p style={{ color: "#10b981" }}>Fix: {f.fix}</p>
+        </div>
+      )}
+    </li>
+  );
+}
+function SarifPanel({ id, source, onSource, audit, onRun }: { id: string; source: string; onSource: (v: string) => void; audit: Extra<SarifAudit>; onRun: () => void }) {
+  const a = audit.state === "ok" ? audit.value : undefined;
+  return (
+    <div id={id} className="text-sm space-y-3" data-testid="sarif-panel">
+      <p className="text-xs text-muted">Static audit (POST /api/audit-sarif): the Studio parses the code, it never runs it. Rules LAZ001 to LAZ007.</p>
+      <div className="flex flex-wrap gap-2 items-center">
+        <select value={source} onChange={(e) => onSource(e.target.value)} aria-label="What to audit" className="text-xs rounded-md border border-border bg-transparent p-2">
+          <option value="specimen">Active specimen</option>
+          {SARIF_EXAMPLES.map((ex) => (
+            <option key={ex} value={ex}>
+              Example repo: {ex}
+            </option>
+          ))}
+        </select>
+        <Btn onClick={onRun} disabled={audit.state === "running"}>
+          Run SARIF Audit
+        </Btn>
+        <Btn onClick={() => a !== undefined && downloadSarif(a)} disabled={a === undefined}>
+          <Download size={14} className="inline mr-1" />
+          Download .sarif
+        </Btn>
+      </div>
+      {audit.state === "running" && <p className="text-xs text-muted">Auditing...</p>}
+      {audit.state === "error" && (
+        <p className="text-xs" style={RED}>
+          SARIF audit unavailable: {audit.error}
+        </p>
+      )}
+      {a !== undefined && (
+        <div className="space-y-2" role="status">
+          <p className="text-xs">
+            {a.source.name}: {a.total} finding{a.total === 1 ? "" : "s"} ({a.totals.high} high, {a.totals.medium} medium, {a.totals.info} info) {DOT} {a.files} file{a.files === 1 ? "" : "s"} {DOT} migration readiness {a.readiness}/100 (grade {a.grade})
+          </p>
+          <div className="flex flex-wrap gap-2">
+            {a.byRule.map((r) => (
+              <Badge key={r.id} title={r.title}>
+                {r.id} {DOT} {r.count}
+              </Badge>
+            ))}
+          </div>
+          {a.total === 0 && <p className="text-xs text-muted">No risky patterns found.</p>}
+          {groupFindings(a.findings).map((g) => (
+            <div key={g.severity} data-severity={g.severity}>
+              <h4 className="text-xs font-bold" style={{ color: SEVERITY_COLOR[g.severity] }}>
+                {g.label} ({g.count})
+              </h4>
+              {g.rules.map((r) => (
+                <div key={r.ruleId} className="ml-2 mb-2">
+                  <div className="text-xs text-muted">
+                    {r.ruleId} {DOT} {r.ruleName} ({r.findings.length})
+                  </div>
+                  <ul className="space-y-1">
+                    {r.findings.map((f) => (
+                      <FindingRow key={`${f.uri}:${f.line}:${f.ruleId}`} f={f} />
+                    ))}
+                  </ul>
+                </div>
+              ))}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
 function Signature({ report, cert, tamper, onTamper }: { report: VerifyReport; cert: Extra<CertificateVerdict>; tamper: Extra<TamperTest>; onTamper: () => void }) {
   if (cert.state === "idle") return null;
   const signed = report.certificate !== undefined;
@@ -502,12 +705,14 @@ function Signature({ report, cert, tamper, onTamper }: { report: VerifyReport; c
 function VerifyResult({
   report,
   naive,
+  perf,
   cert,
   tamper,
   onTamper,
 }: {
   report: VerifyReport;
   naive: Extra<NaiveComparison>;
+  perf: Extra<PerfParity>;
   cert: Extra<CertificateVerdict>;
   tamper: Extra<TamperTest>;
   onTamper: () => void;
@@ -529,6 +734,7 @@ function VerifyResult({
       {m.ran && m.survived > 0 && <p className="text-muted">{m.survived} mutant(s) survived: each one is a finding to explain or a reason to widen the fuzz schema.</p>}
       {!m.ran && <p className="text-muted">{m.reason}</p>}
       <NaiveTrap naive={naive} />
+      <PerfParityBlock perf={perf} />
       <Signature report={report} cert={cert} tamper={tamper} onTamper={onTamper} />
       <p className="text-muted text-xs">Schema: {JSON.stringify(report.schema)}</p>
       {report.modernCode !== "" && <pre className="text-xs font-mono overflow-auto max-h-64 rounded-md border border-border p-3">{report.modernCode}</pre>}
