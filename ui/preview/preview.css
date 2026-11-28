@@ -95,3 +95,10 @@ pre { background: #060a12; }
 .p-2 { padding: 0.5rem; }
 .space-y-0\.5 > :not([hidden]) ~ :not([hidden]) { margin-top: 0.125rem; }
 .space-y-3 > :not([hidden]) ~ :not([hidden]) { margin-top: 0.75rem; }
+/* V18 utilities (policy panel, audit ledger table) */
+.items-start { align-items: flex-start; }
+.overflow-x-auto { overflow-x: auto; }
+.pr-3 { padding-right: 0.75rem; }
+.py-1 { padding-top: 0.25rem; padding-bottom: 0.25rem; }
+.text-left { text-align: left; }
+.whitespace-nowrap { white-space: nowrap; }

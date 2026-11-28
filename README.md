@@ -49,6 +49,15 @@ the facts each stage produced: AST scan, rules applied and rolled back, `Object.
 specimens: `stringHash32`, `legacy-int-halve`, `legacyReadConfigCb`, `legacySubclassMeter`, `legacyPromiseChain`.
 Performance Parity needs a Studio with V14 and the SARIF audit needs V16; an older Studio is reported as such.
 
+### Guardrail policies and the audit ledger (V18)
+
+The dashboard shows Lazarus V18's purity pillar (`purityProof`: global leaks, prototype safety, input-mutation parity) next to the other
+proofs, and a sixth built-in specimen, `legacyLeakyMutator`. **Crew Guardrail Policies** (require 100% mutant kill, block on global
+leaks, keep the nightly audit read-only) are saved with the app settings and evaluated after every live verification:
+`Policy Gate: PASS` or `Policy Gate: BLOCKED (reason)`. The **Signed Verification Audit Ledger** appends a hash-chained entry per
+verification (parity, purity, mutants, perf ratio, SARIF count, Ed25519 key id and status, gate) and exports as
+`lazarus-audit-ledger.json`. The ledger is kept in this browser only.
+
 ### Local browser preview (dev only)
 ```bash
 npm install            # react and react-dom are root devDependencies used only by the preview

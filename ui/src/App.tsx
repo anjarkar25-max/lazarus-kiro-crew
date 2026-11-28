@@ -3,31 +3,45 @@ import { Badge, Btn, Card, CardTitle, EmptyState, Input, PageHeader, StatCard } 
 import { Activity, CalendarClock, ChevronDown, ChevronRight, Download, Send, ShieldCheck, Zap } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  DEFAULT_POLICY,
   DEFAULT_STUDIO_URL,
+  LEDGER_FILE,
   SARIF_EXAMPLES,
   SARIF_FILE,
   StudioError,
+  appendLedger,
   auditSarif,
+  buildLedgerEntry,
   checkStudio,
   compareNaive,
+  evaluatePolicy,
   groupFindings,
   handoffOf,
   isFlatSchema,
+  ledgerJson,
   normalizeStudioUrl,
   perfLabel,
   perfParity,
+  purityLine,
+  purityVerdict,
+  readLedger,
+  readPolicy,
   sarifFileText,
   studioLabLink,
   testTamper,
   verifyCertificate,
+  verifyLedger,
   verifySpecimen,
   type CertificateVerdict,
+  type CrewPolicy,
   type Extra,
   type FindingSeverity,
   type FlatSchema,
   type HandoffStage,
+  type LedgerEntry,
   type NaiveComparison,
   type PerfParity,
+  type PolicyVerdict,
   type SarifAudit,
   type SarifFinding,
   type StageStatus,
@@ -56,8 +70,27 @@ const SKILLS = [
 interface AppConfig {
   lazarusStudioUrl: string;
   targetLegacyDir: string;
+  policy: CrewPolicy;
 }
-const DEFAULT_CONFIG: AppConfig = { lazarusStudioUrl: DEFAULT_STUDIO_URL, targetLegacyDir: "./src" };
+const DEFAULT_CONFIG: AppConfig = { lazarusStudioUrl: DEFAULT_STUDIO_URL, targetLegacyDir: "./src", policy: DEFAULT_POLICY };
+const LEDGER_KEY = "lazarus-crew:audit-ledger:v1";
+/** The ledger kept in this browser, when the host allows localStorage; a missing or broken copy is an empty ledger. */
+function loadLedger(): LedgerEntry[] {
+  try {
+    const text = globalThis.localStorage?.getItem(LEDGER_KEY);
+    return text === null || text === undefined ? [] : readLedger(JSON.parse(text) as unknown);
+  } catch {
+    return [];
+  }
+}
+function storeLedger(entries: readonly LedgerEntry[]): void {
+  try {
+    if (entries.length === 0) globalThis.localStorage?.removeItem(LEDGER_KEY);
+    else globalThis.localStorage?.setItem(LEDGER_KEY, JSON.stringify(entries));
+  } catch {
+    /* storage is not available: the ledger stays in memory and can still be exported */
+  }
+}
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
@@ -69,6 +102,7 @@ function readConfig(data: unknown): AppConfig {
   return {
     lazarusStudioUrl: typeof src["lazarusStudioUrl"] === "string" && src["lazarusStudioUrl"] !== "" ? src["lazarusStudioUrl"] : DEFAULT_CONFIG.lazarusStudioUrl,
     targetLegacyDir: typeof src["targetLegacyDir"] === "string" && src["targetLegacyDir"] !== "" ? src["targetLegacyDir"] : DEFAULT_CONFIG.targetLegacyDir,
+    policy: readPolicy(src["policy"]),
   };
 }
 
@@ -77,6 +111,8 @@ interface CronView {
   readonly paused: boolean;
   readonly schedule: string;
   readonly nextRun?: string;
+  /** The scheduled audit's prompt, when the cron list reports it (the Policy Gate checks it is read-only). */
+  readonly message?: string;
 }
 /** Finds this app's audit cron in GET /api/crons (an array, or an object holding one). */
 function readCron(data: unknown): CronView {
@@ -85,7 +121,8 @@ function readCron(data: unknown): CronView {
   if (!isRecord(job)) return { found: false, paused: true, schedule: CRON_EXPR };
   const paused = job["enabled"] === false || job["paused"] === true || job["status"] === "paused";
   const next = job["next_run"] ?? job["nextRun"];
-  return { found: true, paused, schedule: typeof job["cron_expr"] === "string" ? job["cron_expr"] : CRON_EXPR, ...(typeof next === "string" ? { nextRun: next } : {}) };
+  const message = job["message"] ?? job["prompt"];
+  return { found: true, paused, schedule: typeof job["cron_expr"] === "string" ? job["cron_expr"] : CRON_EXPR, ...(typeof next === "string" ? { nextRun: next } : {}), ...(typeof message === "string" && message !== "" ? { message } : {}) };
 }
 
 type Load<T> = { readonly state: "loading" } | { readonly state: "ok"; readonly value: T } | { readonly state: "error"; readonly error: string };
@@ -123,6 +160,26 @@ export default function LazarusCrewPage() {
   const [sarifOpen, setSarifOpen] = useState(false);
   const [sarifSource, setSarifSource] = useState<string>("specimen");
   const [sarif, setSarif] = useState<Extra<SarifAudit>>(IDLE);
+  const [gate, setGate] = useState<PolicyVerdict | null>(null);
+  const [policyNote, setPolicyNote] = useState("");
+  const [ledger, setLedger] = useState<LedgerEntry[]>(loadLedger);
+  const [ledgerNote, setLedgerNote] = useState("");
+  const [ledgerIntact, setLedgerIntact] = useState(true);
+  const ledgerRef = useRef<LedgerEntry[]>(ledger);
+  const sarifLatest = useRef<Extra<SarifAudit>>(sarif);
+  sarifLatest.current = sarif;
+  const sarifCodeRef = useRef<string | null>(null);
+  const policyRef = useRef(config.policy);
+  policyRef.current = config.policy;
+  const nightlyRef = useRef<string | undefined>(undefined);
+  nightlyRef.current = cron.state === "ok" ? cron.value.message : undefined;
+  useEffect(() => {
+    let live = true;
+    void verifyLedger(ledger).then((v) => live && setLedgerIntact(v.intact));
+    return () => {
+      live = false;
+    };
+  }, [ledger]);
   const sarifRef = useRef<AbortController | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const extrasRef = useRef<AbortController | null>(null);
@@ -174,6 +231,10 @@ export default function LazarusCrewPage() {
     };
   }, [refreshHealth]);
 
+  /** The one place the settings are written (the URL, the folder and the guardrail policies share one config object). */
+  async function persistConfig(next: AppConfig): Promise<void> {
+    await apiRef.current.put(CONFIG_PATH, next);
+  }
   async function saveConfig(): Promise<void> {
     let url: string;
     try {
@@ -187,9 +248,9 @@ export default function LazarusCrewPage() {
       setConfigNote("targetLegacyDir must be a relative path inside the project (no .. segments).");
       return;
     }
-    const next = { lazarusStudioUrl: url, targetLegacyDir: dir };
+    const next = { lazarusStudioUrl: url, targetLegacyDir: dir, policy: config.policy };
     try {
-      await apiRef.current.put(CONFIG_PATH, next);
+      await persistConfig(next);
       setConfig(next);
       setDraft(next);
       setConfigNote("Saved.");
@@ -218,6 +279,7 @@ export default function LazarusCrewPage() {
     setTamper(IDLE);
     setStarted(false);
     setReached(null);
+    setGate(null);
   }
   /** Naive AI trap and Ed25519 verification: separate Studio calls that follow a successful verification. */
   async function runExtras(r: VerifyReport, url: string): Promise<void> {
@@ -226,6 +288,8 @@ export default function LazarusCrewPage() {
     extrasRef.current = ctl;
     const specimen = { name, code, ...(schema !== undefined ? { schema } : {}) };
     const live = (): boolean => !ctl.signal.aborted;
+    let perfFinal: Extra<PerfParity> = IDLE;
+    let certFinal: Extra<CertificateVerdict> = IDLE;
     if (r.asyncCallback === true) setNaive({ state: "skipped", reason: "Error-first callback specimen: the Naive AI comparison covers synchronous specimens." });
     else {
       setNaive({ state: "running" });
@@ -241,22 +305,28 @@ export default function LazarusCrewPage() {
       setPerf({ state: "running" });
       try {
         const value = await perfParity(url, { legacyCode: code, modernCode: r.modernCode, ...(isFlatSchema(r.schema) ? { schema: r.schema } : {}) }, { signal: ctl.signal });
-        if (live()) setPerf({ state: "ok", value });
+        perfFinal = { state: "ok", value };
+        if (live()) setPerf(perfFinal);
       } catch (err: unknown) {
         if (live()) setPerf({ state: "error", error: errorText(err) });
       }
     }
     if (r.certificate === undefined) {
       if (live()) setCert({ state: "skipped", reason: "This Studio sent no Ed25519 signature (it predates Lazarus V13), so the certificate cannot be verified." });
+      certFinal = { state: "skipped", reason: "unsigned" };
+      if (live()) await finishRun(r, certFinal, perfFinal);
       return;
     }
     if (live()) setCert({ state: "running" });
     try {
       const value = await verifyCertificate(url, { signature: r.certificate, resurrectedCode: r.modernCode, legacyCode: code }, { signal: ctl.signal });
-      if (live()) setCert({ state: "ok", value });
+      certFinal = { state: "ok", value };
+      if (live()) setCert(certFinal);
     } catch (err: unknown) {
-      if (live()) setCert({ state: "error", error: errorText(err) });
+      certFinal = { state: "error", error: errorText(err) };
+      if (live()) setCert(certFinal);
     }
+    if (live()) await finishRun(r, certFinal, perfFinal);
   }
   async function runTamper(): Promise<void> {
     if (report === null || report.certificate === undefined) return;
@@ -272,6 +342,52 @@ export default function LazarusCrewPage() {
     }
   }
 
+  /** Runs once per verification, after the follow-up checks: evaluates the Crew policies, then appends the signed ledger entry. */
+  async function finishRun(r: VerifyReport, certFinal: Extra<CertificateVerdict>, perfFinal: Extra<PerfParity>): Promise<void> {
+    const verdict = evaluatePolicy(policyRef.current, { report: r, nightlyPrompt: nightlyRef.current });
+    setGate(verdict);
+    const audit = sarifLatest.current;
+    const sarifFindings = audit.state === "ok" && audit.value.source.kind === "code" && sarifCodeRef.current === code ? audit.value.total : null;
+    const specimenId = SPECIMENS.find((s) => s.code === code)?.id ?? `custom:${name.trim() || "specimen"}`;
+    try {
+      const fields = buildLedgerEntry({ now: new Date(), specimenId, report: r, cert: certFinal, perf: perfFinal, sarifFindings, gate: verdict });
+      const next = await appendLedger(ledgerRef.current, fields);
+      ledgerRef.current = next;
+      setLedger(next);
+      storeLedger(next);
+      setLedgerNote("");
+    } catch (err: unknown) {
+      setLedgerNote("Ledger entry not written: " + errorText(err));
+    }
+  }
+  async function savePolicy(key: keyof CrewPolicy, on: boolean): Promise<void> {
+    const policy: CrewPolicy = { ...config.policy, [key]: on };
+    const next = { ...config, policy };
+    setConfig(next);
+    setDraft((d) => ({ ...d, policy }));
+    try {
+      await persistConfig(next);
+      setPolicyNote("Saved with the app settings.");
+    } catch (err: unknown) {
+      setPolicyNote("Applied for this session only, could not save: " + errorText(err));
+    }
+  }
+  function exportLedger(): void {
+    const url = URL.createObjectURL(new Blob([ledgerJson(ledgerRef.current)], { type: "application/json" }));
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = LEDGER_FILE;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+  }
+  function clearLedger(): void {
+    ledgerRef.current = [];
+    setLedger([]);
+    storeLedger([]);
+    setLedgerNote("Ledger cleared.");
+  }
   function dispatch(agent: "lazarus-archaeologist" | "lazarus-necromancer"): void {
     if (code.trim() === "") {
       setVerifyError("Paste a legacy snippet or pick a built-in specimen first.");
@@ -306,6 +422,7 @@ export default function LazarusCrewPage() {
       setReport(r);
       notify(r.success ? `Parity proven for ${r.name}` : `Parity NOT proven for ${r.name}`);
       if (r.success) void runExtras(r, config.lazarusStudioUrl);
+      else void finishRun(r, { state: "skipped", reason: "parity not proven, nothing was signed" }, IDLE);
     } catch (err: unknown) {
       if (ctl.signal.aborted && !(err instanceof StudioError && err.kind === "timeout")) return;
       setVerifyError(errorText(err));
@@ -322,6 +439,7 @@ export default function LazarusCrewPage() {
     const ctl = new AbortController();
     sarifRef.current = ctl;
     setSarif({ state: "running" });
+    sarifCodeRef.current = sarifSource === "specimen" ? code : null;
     try {
       const value = await auditSarif(config.lazarusStudioUrl, sarifSource === "specimen" ? { code } : { example: sarifSource }, { signal: ctl.signal });
       if (!ctl.signal.aborted) setSarif({ state: "ok", value });
@@ -331,7 +449,7 @@ export default function LazarusCrewPage() {
   }
 
   const busy = step !== null;
-  const stages = handoffOf({ started, busy, reached, error: verifyError, report, naive, perf, cert, tamper });
+  const stages = handoffOf({ started, busy, reached, error: verifyError, report, naive, perf, cert, tamper, policy: gate ?? undefined });
   const link = studioLabLink(config.lazarusStudioUrl, { name, code });
   const statusValue = status.state === "loading" ? "..." : status.state === "error" ? "Unavailable" : "Online";
   const statusDetail =
@@ -419,6 +537,7 @@ export default function LazarusCrewPage() {
             </p>
           )}
           {started && <HandoffBar stages={stages} />}
+          {report !== null && gate !== null && <PolicyBadge gate={gate} />}
           {report !== null && <VerifyResult report={report} naive={naive} perf={perf} cert={cert} tamper={tamper} onTamper={() => void runTamper()} />}
         </Card>
 
@@ -430,6 +549,19 @@ export default function LazarusCrewPage() {
             </Btn>
           </CardTitle>
           {sarifOpen && <SarifPanel id="sarif-panel" source={sarifSource} onSource={setSarifSource} audit={sarif} onRun={() => void runSarif()} />}
+        </Card>
+
+        <Card className="mb-6">
+          <CardTitle>
+            <ShieldCheck size={16} className="inline mr-2" />
+            Crew Guardrail Policies
+          </CardTitle>
+          <PolicyPanel policy={config.policy} onChange={(key, on) => void savePolicy(key, on)} note={policyNote} />
+        </Card>
+
+        <Card className="mb-6">
+          <CardTitle>Signed Verification Audit Ledger</CardTitle>
+          <LedgerPanel entries={ledger} intact={ledgerIntact} note={ledgerNote} onExport={exportLedger} onClear={clearLedger} />
         </Card>
 
         <div className="grid gap-3.5 grid-cols-[repeat(auto-fit,minmax(320px,1fr))]">
@@ -735,9 +867,112 @@ function VerifyResult({
       {!m.ran && <p className="text-muted">{m.reason}</p>}
       <NaiveTrap naive={naive} />
       <PerfParityBlock perf={perf} />
+      <PurityBlock report={report} />
       <Signature report={report} cert={cert} tamper={tamper} onTamper={onTamper} />
       <p className="text-muted text-xs">Schema: {JSON.stringify(report.schema)}</p>
       {report.modernCode !== "" && <pre className="text-xs font-mono overflow-auto max-h-64 rounded-md border border-border p-3">{report.modernCode}</pre>}
+    </div>
+  );
+}
+const POLICIES: ReadonlyArray<{ readonly key: keyof CrewPolicy; readonly label: string; readonly hint: string }> = [
+  { key: "requireFullMutantKill", label: "Require 100% mutant kill before PR export", hint: "Blocks the gate when a mutant survives, the audit baseline is unverified or the audit failed. Async and multi-export specimens are not audited by the Studio." },
+  { key: "blockOnGlobalLeaks", label: "Flag/fail if undeclared global leaks remain unfixed", hint: "Blocks when the purity proof says a leaked global is still there, or when a synchronous specimen has no purity proof (a Studio older than V18)." },
+  { key: "readOnlyNightlyAudit", label: "Keep scheduled weekday audit strictly read-only", hint: "Blocks when the nightly audit's prompt asks for anything but reading (the prompt must say Do not modify and ask for no write action)." },
+];
+function PolicyPanel({ policy, onChange, note }: { policy: CrewPolicy; onChange: (key: keyof CrewPolicy, on: boolean) => void; note: string }) {
+  return (
+    <div className="text-sm space-y-2" data-testid="policy-panel">
+      <p className="text-xs text-muted">Evaluated after every live verification against what the Studio returned. Saved with the app settings.</p>
+      {POLICIES.map((p) => (
+        <label key={p.key} className="flex items-start gap-2 text-xs" title={p.hint}>
+          <input type="checkbox" checked={policy[p.key]} onChange={(e) => onChange(p.key, e.target.checked)} aria-label={p.label} />
+          <span>
+            <span className="font-bold">{p.label}</span>
+            <span className="block text-muted">{p.hint}</span>
+          </span>
+        </label>
+      ))}
+      {note !== "" && <p className="text-xs text-muted">{note}</p>}
+    </div>
+  );
+}
+/** `Policy Gate: PASS` or `Policy Gate: BLOCKED (reason)`, with the rules that did not apply as the tooltip. */
+function PolicyBadge({ gate }: { gate: PolicyVerdict }) {
+  return (
+    <div className="flex flex-wrap gap-2 items-center mt-3" data-testid="policy-gate" data-pass={gate.pass ? "true" : "false"}>
+      <Badge title={gate.notes.join("; ")}>{gate.label}</Badge>
+    </div>
+  );
+}
+/** The fifth proof pillar, next to Exact Parity, Mutant Kill, Perf Parity, Naive AI Trap and Ed25519. */
+function PurityBlock({ report }: { report: VerifyReport }) {
+  const verdict = purityVerdict(report);
+  const p = report.purity;
+  return (
+    <div className="text-xs space-y-1" data-testid="purity">
+      <div className="flex flex-wrap gap-2">
+        <Badge title="Global leaks, prototype safety and input-mutation parity, measured in the Studio sandbox">{`Purity: ${verdict}`}</Badge>
+        {p !== undefined && <Badge>{p.globalLeaksEliminated ? `leaks eliminated (${p.globalLeaksDetected.length} detected)` : "leaks NOT eliminated"}</Badge>}
+        {p !== undefined && <Badge>{p.prototypeSafe ? "prototypes safe" : "prototype polluted"}</Badge>}
+        {p !== undefined && <Badge>{p.inputMutationParity ? "input mutation parity" : "input state differs"}</Badge>}
+      </div>
+      {p !== undefined && <p className="text-muted">{purityLine(p)} {DOT} {p.samples} sandboxed samples</p>}
+      {p === undefined && verdict === "not measured" && <p className="text-muted">This Studio sent no purity proof (it predates Lazarus V18), so the pillar is not measured.</p>}
+      {p === undefined && verdict === "n/a" && <p className="text-muted">The purity audit covers synchronous specimens.</p>}
+    </div>
+  );
+}
+function LedgerPanel({ entries, intact, note, onExport, onClear }: { entries: readonly LedgerEntry[]; intact: boolean; note: string; onExport: () => void; onClear: () => void }) {
+  return (
+    <div className="text-sm space-y-2" data-testid="ledger">
+      <p className="text-xs text-muted">
+        One hash-chained entry per live verification: {entries.length} recorded{entries.length > 0 ? (intact ? ", chain intact" : ", CHAIN BROKEN") : ""}. Kept in this browser only.
+      </p>
+      <div className="flex flex-wrap gap-2 items-center">
+        <Btn onClick={onExport} disabled={entries.length === 0}>
+          <Download size={14} className="inline mr-1" />
+          Export Ledger (.json)
+        </Btn>
+        <Btn onClick={onClear} disabled={entries.length === 0}>
+          Clear
+        </Btn>
+        {note !== "" && <span className="text-xs text-muted">{note}</span>}
+      </div>
+      {entries.length > 0 && (
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs text-left">
+            <thead>
+              <tr className="text-muted">
+                {["#", "Time", "Specimen", "Parity", "Purity", "Mutants", "Perf", "SARIF", "Ed25519", "Policy Gate"].map((h) => (
+                  <th key={h} className="pr-3 py-1 whitespace-nowrap">
+                    {h}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {[...entries].reverse().slice(0, 12).map((e) => (
+                <tr key={e.seq} data-testid="ledger-row">
+                  <td className="pr-3 py-1">{e.seq}</td>
+                  <td className="pr-3 py-1 whitespace-nowrap">{e.timestamp.slice(11, 19)}</td>
+                  <td className="pr-3 py-1 whitespace-nowrap">{e.specimenId}</td>
+                  <td className="pr-3 py-1">{e.parity}</td>
+                  <td className="pr-3 py-1">{e.purity}</td>
+                  <td className="pr-3 py-1">{e.mutantKill ?? "-"}</td>
+                  <td className="pr-3 py-1">{e.perfRatio === null ? "-" : `${e.perfRatio.toFixed(2)}x`}</td>
+                  <td className="pr-3 py-1">{e.sarifFindings ?? "-"}</td>
+                  <td className="pr-3 py-1 whitespace-nowrap">
+                    {e.keyId ?? "-"} {e.signature}
+                  </td>
+                  <td className="pr-3 py-1" title={e.policyDetail}>
+                    {e.policyGate}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
     </div>
   );
 }

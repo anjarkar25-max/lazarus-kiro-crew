@@ -41,4 +41,13 @@ export const SPECIMENS: ReadonlyArray<Specimen & { readonly id: string; readonly
     schema: { text: "string" },
     note: "A .then().catch() Promise chain becomes async/await with try/catch; both the resolved and the rejected settlements are fuzzed. The mutation audit, the Naive AI trap and Performance Parity apply to synchronous specimens only.",
   },
+
+  {
+    id: "legacyLeakyMutator",
+    label: "legacyLeakyMutator",
+    name: "legacyLeakyMutator",
+    code: "// ES5 reducer: leaks its accumulator onto the global object and mutates the array it was given\nfunction legacyLeakyMutator(list, factor) {\n  total = 0;\n  if (!Array.isArray(list)) return total;\n  for (var i = 0; i < list.length; i++) {\n    list[i] = list[i] * factor;\n    total = total + list[i];\n  }\n  return total;\n}\n\nmodule.exports = legacyLeakyMutator;",
+    schema: { list: "json", factor: "integer" },
+    note: "ES5 purity trap: total = 0 leaks onto the global object (a ReferenceError in strict ES2022) and the loop mutates the array it was given. Lazarus declares the variable with let (global-leak-fix) and proves Object.is parity, zero global leaks, untouched prototypes and identical input state. The Naive AI strict-mode rewrite throws.",
+  },
 ];

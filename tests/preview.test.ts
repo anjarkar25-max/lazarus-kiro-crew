@@ -4,7 +4,8 @@ import type { AddressInfo } from "node:net";
 import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { auditSarif, compareNaive, handoffOf, perfParity, testTamper, verifySpecimen } from "../ui/src/lazarus-client.js";
+import { appendLedger, auditSarif, buildLedgerEntry, compareNaive, evaluatePolicy, handoffOf, ledgerJson, perfParity, readLedger, testTamper, verifyLedger, verifySpecimen, type CrewPolicy, type LedgerEntry } from "../ui/src/lazarus-client.js";
+import { SPECIMENS } from "../ui/src/specimens.js";
 
 // The local browser preview (`npm run preview`) is dev-only: these tests pin that it works and that it never leaks into the
 // installed app.
@@ -46,14 +47,16 @@ function fakeStudio(): Promise<{ server: http.Server; origin: string; hits: stri
       }
       if (req.url === "/api/verify-certificate") {
         const sent = JSON.parse(body) as { resurrectedCode: string };
-        const valid = sent.resurrectedCode === RESULT.modernCode;
+        const valid = sent.resurrectedCode === RESULT.modernCode || sent.resurrectedCode === "let total = 0;";
         return json(200, { valid, reason: valid ? "verified" : "Digest mismatch", expectedDigest: "e", actualDigest: valid ? "e" : "f", keyId: "k1" });
       }
       if (req.url === "/api/resurrect") {
         res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
         res.write(`data: ${JSON.stringify({ kind: "event", event: { type: "agent_started" } })}\n\n`);
         setTimeout(() => {
-          res.write(`data: ${JSON.stringify({ kind: "result", result: RESULT })}\n\n`);
+          const asked = (JSON.parse(body || "{}") as { name?: string }).name;
+          const leaky = { ...RESULT, name: "legacyLeakyMutator", modernCode: "let total = 0;", purityProof: { globalLeaksDetected: ["total"], globalLeaksEliminated: true, prototypeSafe: true, inputMutationParity: true, legacyMutatesInput: true, legacyLeakedGlobals: ["total"], samples: 6, proven: true, details: [] } };
+          res.write(`data: ${JSON.stringify({ kind: "result", result: asked === "legacyLeakyMutator" ? leaky : RESULT })}\n\n`);
           res.end();
         }, 120);
         return;
@@ -230,7 +233,45 @@ describe("preview harness: live server (Vite dev server + proxy) against a fake 
     expect(stages.map((s) => `${s.label}:${s.status}`)).toEqual(["Archaeologist:done", "Necromancer:done", "Exorcist:done"]);
     expect(stages[2]?.facts).toEqual(expect.arrayContaining(["Object.is parity: PROVEN (10 fuzz runs)", "Mutants killed: 4/4 (100%)", "Perf Parity: 1.12x \u00b7 3.4\u00b5s vs 3.8\u00b5s (faster)", "Ed25519: VERIFIED"]));
   });
-  it("refuses to start for an invalid target", async () => {
+  it("drives the V18 flow through the preview origin: sixth specimen, purityProof, Policy Gate PASS and BLOCKED, ledger append and JSON export", async () => {
+    const spec = SPECIMENS[5];
+    expect(spec?.id).toBe("legacyLeakyMutator");
+    const report = await verifySpecimen(app.url, { name: spec?.name ?? "", code: spec?.code ?? "", ...(spec?.schema !== undefined ? { schema: spec.schema } : {}) });
+    expect(report).toMatchObject({ success: true, name: "legacyLeakyMutator", purity: { proven: true, globalLeaksDetected: ["total"], globalLeaksEliminated: true, prototypeSafe: true, inputMutationParity: true } });
+    expect(studio.hits).toEqual(expect.arrayContaining(["POST /api/resurrect"]));
+    const policy: CrewPolicy = { requireFullMutantKill: true, blockOnGlobalLeaks: true, readOnlyNightlyAudit: true };
+    const pass = evaluatePolicy(policy, { report });
+    expect(pass).toMatchObject({ pass: true, label: "Policy Gate: PASS" });
+    const survivor = { ...report, mutation: { ran: true as const, killed: 3, total: 4, survived: 1, killRatePercent: 75, baselineVerified: true } };
+    const blocked = evaluatePolicy(policy, { report: survivor });
+    expect(blocked.label).toBe("Policy Gate: BLOCKED (1 of 4 mutants survived)");
+    // An older Studio sends no purityProof: the pillar is not measured and the leak policy blocks instead of assuming.
+    const { purity: _purity, ...older } = report;
+    expect(evaluatePolicy(policy, { report: older }).label).toBe("Policy Gate: BLOCKED (purity not measured (this Studio predates Lazarus V18))");
+    const perf = await perfParity(app.url, { legacyCode: spec?.code ?? "", modernCode: report.modernCode });
+    const cert = report.certificate === undefined ? undefined : await testTamper(app.url, report.certificate, report.modernCode);
+    expect(cert?.detected).toBe(true);
+    let ledger: LedgerEntry[] = [];
+    ledger = await appendLedger(ledger, buildLedgerEntry({ now: new Date("2026-03-04T05:06:07.000Z"), specimenId: spec?.id ?? "", report, cert: { state: "ok", value: cert?.intact ?? { valid: false, reason: "", expectedDigest: "", actualDigest: "", keyId: "" } }, perf: { state: "ok", value: perf }, sarifFindings: null, gate: pass }));
+    ledger = await appendLedger(ledger, buildLedgerEntry({ now: new Date("2026-03-04T05:07:00.000Z"), specimenId: spec?.id ?? "", report: survivor, cert: { state: "skipped", reason: "unsigned" }, perf: { state: "skipped", reason: "x" }, sarifFindings: 2, gate: blocked }));
+    expect(ledger[0]).toMatchObject({ specimenId: "legacyLeakyMutator", parity: "PROVEN", purity: "PROVEN", mutantKill: "4/4", signature: "VERIFIED", keyId: "k1", policyGate: "PASS", sarifFindings: null });
+    expect(ledger[1]).toMatchObject({ mutantKill: "3/4", signature: "UNSIGNED", policyGate: "BLOCKED", sarifFindings: 2 });
+    expect(await verifyLedger(ledger)).toEqual({ intact: true });
+    const exported = JSON.parse(ledgerJson(ledger)) as { entries: unknown; count: number; chainHead: string };
+    expect(exported.count).toBe(2);
+    expect(exported.chainHead).toBe(ledger[1]?.hash);
+    expect(await verifyLedger(readLedger(exported))).toEqual({ intact: true });
+    const handoff = handoffOf({ started: true, busy: false, reached: "done", error: "", report: survivor, naive: { state: "skipped", reason: "x" }, perf: { state: "ok", value: perf }, cert: { state: "ok", value: cert?.intact ?? { valid: true, reason: "", expectedDigest: "", actualDigest: "", keyId: "k1" } }, tamper: { state: "idle" }, policy: blocked });
+    expect(handoff[2]).toMatchObject({ status: "failed" });
+    expect(handoff[2]?.facts).toContain("Policy Gate: BLOCKED (1 of 4 mutants survived)");
+  });
+  it("serves the real dashboard with the V18 panels (policies, ledger, purity) and no mock code in the shipped bundle", async () => {
+    const appModule = await get("/src/App.tsx");
+    expect(appModule.status).toBe(200);
+    for (const s of ["Crew Guardrail Policies", "Signed Verification Audit Ledger", "Export Ledger (.json)", "PolicyBadge", "PurityBlock"]) expect(appModule.text, s).toContain(s);
+    const bundle = read("ui/dist/index.mjs");
+    for (const s of ["mock-sdk", "mock-ui", "kc-frame", "/__preview"]) expect(bundle, s).not.toContain(s);
+  });  it("refuses to start for an invalid target", async () => {
     await expect(preview.createPreviewServer({ port: 0, target: "http://lazarus.example" })).rejects.toThrow(/https/);
   });
 });

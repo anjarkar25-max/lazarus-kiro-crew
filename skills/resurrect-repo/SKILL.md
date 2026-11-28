@@ -63,6 +63,11 @@ code disagree under exact `Object.is`. Report real outputs only. Never run legac
   fuzzed. The built-in specimen `legacyPromiseChain` shows it. Like error-first callbacks, it skips the mutation audit,
   the Naive AI trap and Performance Parity: say so instead of reporting a score. `npm run resurrect` and the MCP tool
   `resurrect_legacy` route both async shapes the same way.
+- **Global leaks (Lazarus V18):** a function that assigns an undeclared variable (`total = 0;`) leaks onto the global object in sloppy ES5
+  and throws a `ReferenceError` in strict ES2022. The Necromancer rule `global-leak-fix` turns a leak that is private to one function
+  into `let total = 0;`; any other leak is kept and flagged, never guessed. `lazarus audit` and `POST /api/audit-sarif` report the leaks
+  as `LAZ008` (`UndeclaredGlobalLeak`). The built-in specimen `legacyLeakyMutator` (a leaked accumulator plus an array it mutates) shows
+  it: a naive strict-mode rewrite throws, Lazarus declares the variable and proves parity.
 - Speculative rules (`x | 0` to `Math.trunc(x) || 0`, prototype to class) are rolled back automatically when the
   fuzzer blames them. Explain which rules were kept and which were rolled back.
 
@@ -78,6 +83,10 @@ parity alone is not enough.
   when parity fails.
 - **Studio:** `POST /api/export-bundle` or `POST /api/export-zip`.
 - Before opening a PR, hand the result to lazarus-exorcist (the `prove-parity-and-mutants` skill).
+
+**Offline report:** a Studio export (`POST /api/export-zip`, **Download .zip PR Archive**) also contains `RESURRECTION_REPORT.html`: one
+file with no script or link that shows the five-pillar scorecard, the side-by-side diff, the rollback trace, the mutant autopsy and the
+`tsc --strict` result. Hand it to reviewers who have no Studio. **PR Preview** in the Studio shows the pull request before it is opened.
 
 ## Report
 For each module, give the fuzz runs and attempts, the rules kept and rolled back, the `tsc --strict` result and the

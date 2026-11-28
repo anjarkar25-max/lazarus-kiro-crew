@@ -184,6 +184,8 @@ export interface VerifyReport {
   readonly asyncCallback?: boolean;
   /** The AST rules the Studio kept and rolled back (Rule Blame), when it reported them (V15 or later). */
   readonly rules?: RuleSummary;
+  /** The purity proof (V18): global leaks, prototype safety and input-mutation parity. Absent for an older Studio, async and multi-export specimens. */
+  readonly purity?: PuritySummary;
 }
 
 export interface RuleSummary {
@@ -301,6 +303,7 @@ export async function verifySpecimen(rawUrl: unknown, specimen: Specimen, opts: 
   const signature = isRecord(result["certificate"]) ? readSignature(result["certificate"]["signature"]) : undefined;
   const asyncCallback = isRecord(result["asyncCallback"]);
   const rules = readRules(result["ruleBlame"]);
+  const purity = readPurity(result["purityProof"]);
   let mutation: MutationSummary;
   if (!success) {
     mutation = { ran: false, reason: "Parity was not proven, so there is no verified code to attack." };
@@ -342,6 +345,7 @@ export async function verifySpecimen(rawUrl: unknown, specimen: Specimen, opts: 
     ...(signature !== undefined ? { certificate: signature } : {}),
     ...(asyncCallback ? { asyncCallback: true } : {}),
     ...(rules !== undefined ? { rules } : {}),
+    ...(purity !== undefined ? { purity } : {}),
   };
 }
 
@@ -650,6 +654,8 @@ export interface HandoffInput {
   readonly perf: Extra<PerfParity>;
   readonly cert: Extra<CertificateVerdict>;
   readonly tamper: Extra<TamperTest>;
+  /** The Crew Policy Gate verdict of this run, once evaluated. A blocked gate fails the Exorcist step. */
+  readonly policy?: PolicyVerdict | undefined;
 }
 const plural = (n: number, one: string, many = `${one}s`): string => `${n} ${n === 1 ? one : many}`;
 /** The three-agent handoff bar: exact status and facts per stage. Pure, so the dashboard and the tests share it. */
@@ -687,7 +693,7 @@ export function handoffOf(input: HandoffInput): HandoffStage[] {
   let exorcist: HandoffStage;
   if (report === null) exorcist = pendingStage("exorcist", "Exorcist");
   else if (!report.success) {
-    exorcist = { id: "exorcist", label: "Exorcist", status: "failed", facts: ["Object.is parity: NOT PROVEN", ...(report.counterexample !== undefined ? [`counterexample: ${report.counterexample}`] : [])] };
+    exorcist = { id: "exorcist", label: "Exorcist", status: "failed", facts: ["Object.is parity: NOT PROVEN", ...(report.counterexample !== undefined ? [`counterexample: ${report.counterexample}`] : []), ...(input.policy !== undefined ? [input.policy.label] : [])] };
   } else {
     const m = report.mutation;
     const { naive, perf, cert, tamper } = input;
@@ -697,8 +703,10 @@ export function handoffOf(input: HandoffInput): HandoffStage[] {
     facts.push(perf.state === "ok" ? (perf.value.skipped ? `Perf Parity: skipped (${perf.value.reason})` : `Perf Parity: ${perfLabel(perf.value)} (${perf.value.verdict})`) : `Perf Parity: ${perf.state === "skipped" ? `not run (${perf.reason})` : perf.state === "error" ? `unavailable (${perf.error})` : "measuring"}`);
     facts.push(cert.state === "ok" ? (cert.value.valid ? "Ed25519: VERIFIED" : "Ed25519: TAMPER DETECTED") : cert.state === "skipped" ? "Ed25519: UNSIGNED" : cert.state === "error" ? `Ed25519: unavailable (${cert.error})` : "Ed25519: verifying");
     if (tamper.state === "ok") facts.push(tamper.value.detected ? "1-byte tamper: detected" : "1-byte tamper: NOT detected");
+    facts.push(report.purity !== undefined ? `Purity: ${report.purity.proven ? "PROVEN" : "NOT PROVEN"} (${purityLine(report.purity)})` : `Purity: ${purityVerdict(report)}`);
+    if (input.policy !== undefined) facts.push(input.policy.label);
     const inFlight = busy || [naive, perf, cert].some((e) => e.state === "running" || e.state === "idle");
-    const bad = (cert.state === "ok" && !cert.value.valid) || (m.ran && !m.baselineVerified) || (tamper.state === "ok" && !tamper.value.detected);
+    const bad = (cert.state === "ok" && !cert.value.valid) || (m.ran && !m.baselineVerified) || (tamper.state === "ok" && !tamper.value.detected) || (report.purity !== undefined && !report.purity.proven) || (input.policy !== undefined && !input.policy.pass);
     const warn = (m.ran && m.survived > 0) || cert.state === "skipped" || cert.state === "error" || naive.state === "error" || perf.state === "error" || (perf.state === "ok" && !perf.value.skipped && perf.value.verdict === "slower");
     exorcist = { id: "exorcist", label: "Exorcist", status: inFlight ? "running" : bad ? "failed" : warn ? "warn" : "done", facts };
   }
@@ -722,4 +730,238 @@ export function studioLabLink(rawUrl: unknown, specimen: Specimen): string | und
   for (const b of bytes) bin += String.fromCharCode(b);
   const hash = "#specimen=" + btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
   return hash.length > MAX_LINK_CHARS ? undefined : `${base}/${hash}`;
+}
+
+// ---------------------------------------------------------------------------
+// Lazarus V18: the fifth proof pillar, purity (`purityProof` of POST /api/resurrect)
+// ---------------------------------------------------------------------------
+export interface PuritySummary {
+  /** Undeclared globals the legacy code assigns (found in its AST, plus any new global its run created). */
+  readonly globalLeaksDetected: readonly string[];
+  /** The resurrected code runs under "use strict" with every leak declared and adds nothing to globalThis. */
+  readonly globalLeaksEliminated: boolean;
+  /** Object.prototype and Array.prototype are untouched after both runs. */
+  readonly prototypeSafe: boolean;
+  /** Every input has the identical (Object.is) state after the legacy call and after the resurrected call. */
+  readonly inputMutationParity: boolean;
+  /** Information: the legacy code changed one of its inputs. */
+  readonly legacyMutatesInput: boolean;
+  readonly samples: number;
+  readonly proven: boolean;
+}
+/** The `purityProof` of a result, or undefined when the Studio sent none (older than V18, async, multi-export) or it is malformed. */
+export function readPurity(v: unknown): PuritySummary | undefined {
+  if (!isRecord(v)) return undefined;
+  const leaks = v["globalLeaksDetected"];
+  if (!Array.isArray(leaks) || !leaks.every((x) => typeof x === "string")) return undefined;
+  const flag = (k: string): boolean | undefined => (typeof v[k] === "boolean" ? (v[k] as boolean) : undefined);
+  const eliminated = flag("globalLeaksEliminated");
+  const prototypeSafe = flag("prototypeSafe");
+  const mutationParity = flag("inputMutationParity");
+  if (eliminated === undefined || prototypeSafe === undefined || mutationParity === undefined) return undefined;
+  return {
+    globalLeaksDetected: leaks as string[],
+    globalLeaksEliminated: eliminated,
+    prototypeSafe,
+    inputMutationParity: mutationParity,
+    legacyMutatesInput: v["legacyMutatesInput"] === true,
+    samples: finite(v["samples"]) ? v["samples"] : 0,
+    proven: v["proven"] === true && eliminated && prototypeSafe && mutationParity,
+  };
+}
+/** Async and multi-export specimens are not purity-audited by the Studio. */
+export function purityApplies(report: VerifyReport): boolean {
+  return report.asyncCallback !== true && !(!report.mutation.ran && /^Multi-export module/.test(report.mutation.reason));
+}
+/** `PROVEN`, `NOT PROVEN`, `not measured` (a synchronous specimen without a proof) or `n/a` (async / multi-export). */
+export function purityVerdict(report: VerifyReport): "PROVEN" | "NOT PROVEN" | "not measured" | "n/a" {
+  if (report.purity !== undefined) return report.purity.proven ? "PROVEN" : "NOT PROVEN";
+  return purityApplies(report) ? "not measured" : "n/a";
+}
+/** One line for the dashboard: `Fixed 1 leak (total) \u00b7 prototypes untouched \u00b7 inputs identical`. */
+export function purityLine(p: PuritySummary): string {
+  const n = p.globalLeaksDetected.length;
+  const leaks = n === 0 ? "No global leak" : `${p.globalLeaksEliminated ? "Fixed" : "STILL LEAKING"} ${n} leak${n === 1 ? "" : "s"} (${p.globalLeaksDetected.join(", ")})`;
+  return `${leaks} \u00b7 prototypes ${p.prototypeSafe ? "untouched" : "POLLUTED"} \u00b7 inputs ${p.inputMutationParity ? "identical" : "DIFFER"}${p.legacyMutatesInput ? " (legacy mutates them)" : ""}`;
+}
+
+// ---------------------------------------------------------------------------
+// Crew Guardrail Policies and the Policy Gate
+// ---------------------------------------------------------------------------
+export interface CrewPolicy {
+  /** Require 100% mutant kill before PR export. */
+  readonly requireFullMutantKill: boolean;
+  /** Flag / fail if undeclared global leaks remain unfixed. */
+  readonly blockOnGlobalLeaks: boolean;
+  /** Keep the scheduled weekday audit strictly read-only. */
+  readonly readOnlyNightlyAudit: boolean;
+}
+export const DEFAULT_POLICY: CrewPolicy = { requireFullMutantKill: false, blockOnGlobalLeaks: false, readOnlyNightlyAudit: false };
+/** The `policy` field of the saved app config; anything missing or not exactly `true` is off. */
+export function readPolicy(v: unknown): CrewPolicy {
+  if (!isRecord(v)) return DEFAULT_POLICY;
+  return { requireFullMutantKill: v["requireFullMutantKill"] === true, blockOnGlobalLeaks: v["blockOnGlobalLeaks"] === true, readOnlyNightlyAudit: v["readOnlyNightlyAudit"] === true };
+}
+/** The scheduled audit's prompt as shipped in app.json (a test keeps the two equal). Used when /api/crons does not report the prompt. */
+export const NIGHTLY_AUDIT_PROMPT =
+  "Run the nightly Lazarus legacy audit. Read the lazarus-crew app config (targetLegacyDir, lazarusStudioUrl). Scan every .js and .cjs file under targetLegacyDir (skip node_modules): list the files that still use var, x | 0 truncation, constructor + prototype pairs, arguments, loose == or require()/module.exports, and map the relative require('./...') graph. Flag files that require packages or Node built-ins, because they cannot run in the Lazarus sandbox. Do not modify any file and do not run legacy code on this machine. Post a short report: counts per pattern, the riskiest files first, and the next files to hand to lazarus-necromancer.";
+const WRITE_ACTION = /\b(commit|push|delete|overwrite|rewrite the|write (to|the|a) (file|files)|apply (the )?patch|git (add|commit|push)|create a (pull request|pr)|open a (pull request|pr))\b/i;
+/** A prompt is read-only when it says so ("Do not modify") and asks for no write action. */
+export function isReadOnlyPrompt(text: string): boolean {
+  return /do not modify/i.test(text) && !WRITE_ACTION.test(text);
+}
+export interface PolicyRun {
+  readonly report: VerifyReport;
+  /** The scheduled audit's prompt when the Studio's cron list reported it; the shipped prompt is used otherwise. */
+  readonly nightlyPrompt?: string | undefined;
+}
+export interface PolicyVerdict {
+  readonly pass: boolean;
+  /** Why the gate is blocked (empty when it passes). */
+  readonly reasons: readonly string[];
+  /** Rules that did not apply to this specimen, for the dashboard tooltip. */
+  readonly notes: readonly string[];
+  /** `Policy Gate: PASS` or `Policy Gate: BLOCKED (reason; reason)`. */
+  readonly label: string;
+}
+/**
+ * Evaluates the active policies against what the live Studio run actually returned. Parity that was not proven always blocks.
+ * Nothing is assumed: a check the run could not make is a reason to block when the policy needs it, and a note when the specimen
+ * kind (async, multi-export) is outside what the Studio measures.
+ */
+export function evaluatePolicy(policy: CrewPolicy, run: PolicyRun): PolicyVerdict {
+  const { report } = run;
+  const reasons: string[] = [];
+  const notes: string[] = [];
+  if (!report.success) reasons.push("parity not proven");
+  const m = report.mutation;
+  if (policy.requireFullMutantKill && report.success) {
+    if (m.ran) {
+      if (!m.baselineVerified) reasons.push("mutant audit baseline not verified");
+      else if (m.total === 0) reasons.push("no mutant could be generated, so 100% kill is unproven");
+      else if (m.killed < m.total) reasons.push(`${m.total - m.killed} of ${m.total} mutants survived`);
+    } else if (report.asyncCallback === true || /^Multi-export module/.test(m.reason)) {
+      notes.push("mutant kill: not applicable (the Studio audits single synchronous functions)");
+    } else {
+      reasons.push(`mutant audit not run (${m.reason})`);
+    }
+  }
+  if (policy.blockOnGlobalLeaks && report.success) {
+    if (report.purity !== undefined) {
+      if (!report.purity.globalLeaksEliminated) reasons.push(`undeclared global leak remains: ${report.purity.globalLeaksDetected.join(", ") || "unknown"}`);
+    } else if (purityApplies(report)) {
+      reasons.push("purity not measured (this Studio predates Lazarus V18)");
+    } else {
+      notes.push("global leaks: not applicable (async or multi-export specimen)");
+    }
+  }
+  if (policy.readOnlyNightlyAudit) {
+    const prompt = run.nightlyPrompt ?? NIGHTLY_AUDIT_PROMPT;
+    if (!isReadOnlyPrompt(prompt)) reasons.push("the nightly audit prompt is not read-only");
+  }
+  const pass = reasons.length === 0;
+  return { pass, reasons, notes, label: pass ? "Policy Gate: PASS" : `Policy Gate: BLOCKED (${reasons.join("; ")})` };
+}
+
+// ---------------------------------------------------------------------------
+// Signed Verification Audit Ledger: append-only, hash-chained, exportable
+// ---------------------------------------------------------------------------
+export const LEDGER_FILE = "lazarus-audit-ledger.json";
+export const LEDGER_FORMAT = "lazarus-crew-ledger/v1";
+export const LEDGER_GENESIS = "0".repeat(64);
+export const LEDGER_MAX_ENTRIES = 500;
+export type SignatureStatus = "VERIFIED" | "TAMPER DETECTED" | "UNSIGNED" | "unavailable";
+export interface LedgerFields {
+  readonly timestamp: string;
+  readonly specimenId: string;
+  readonly parity: "PROVEN" | "NOT PROVEN";
+  readonly purity: "PROVEN" | "NOT PROVEN" | "not measured" | "n/a";
+  /** `killed/total`, or null when the mutation audit did not run. */
+  readonly mutantKill: string | null;
+  readonly perfRatio: number | null;
+  /** Findings of a SARIF audit of the same code, or null when none was run. */
+  readonly sarifFindings: number | null;
+  readonly keyId: string | null;
+  readonly signature: SignatureStatus;
+  readonly policyGate: "PASS" | "BLOCKED";
+  readonly policyDetail: string;
+}
+export interface LedgerEntry extends LedgerFields {
+  readonly seq: number;
+  readonly prevHash: string;
+  readonly hash: string;
+}
+export interface LedgerRun {
+  readonly now: Date;
+  readonly specimenId: string;
+  readonly report: VerifyReport;
+  readonly cert: Extra<CertificateVerdict>;
+  readonly perf: Extra<PerfParity>;
+  readonly sarifFindings: number | null;
+  readonly gate: PolicyVerdict;
+}
+/** The ledger fields of one finished verification: only what the run produced. */
+export function buildLedgerEntry(run: LedgerRun): LedgerFields {
+  const { report, cert, perf } = run;
+  const signature: SignatureStatus = cert.state === "ok" ? (cert.value.valid ? "VERIFIED" : "TAMPER DETECTED") : cert.state === "skipped" ? "UNSIGNED" : "unavailable";
+  const keyId = cert.state === "ok" && cert.value.keyId !== "" ? cert.value.keyId : (report.certificate?.keyId ?? null);
+  return {
+    timestamp: run.now.toISOString(),
+    specimenId: run.specimenId,
+    parity: report.success ? "PROVEN" : "NOT PROVEN",
+    purity: purityVerdict(report),
+    mutantKill: report.mutation.ran ? `${report.mutation.killed}/${report.mutation.total}` : null,
+    perfRatio: perf.state === "ok" && !perf.value.skipped ? perf.value.ratio : null,
+    sarifFindings: run.sarifFindings,
+    keyId: keyId === "" ? null : keyId,
+    signature,
+    policyGate: run.gate.pass ? "PASS" : "BLOCKED",
+    policyDetail: run.gate.label,
+  };
+}
+/** SHA-256 hex through WebCrypto (browsers, the Kiro Crew host and Node 20+). */
+export async function sha256Hex(text: string): Promise<string> {
+  const subtle = globalThis.crypto?.subtle;
+  if (subtle === undefined) throw new StudioError("invalid-input", "This environment has no WebCrypto, so the ledger cannot be hash-chained.");
+  const digest = new Uint8Array(await subtle.digest("SHA-256", new TextEncoder().encode(text)));
+  return Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+const chainText = (e: LedgerFields & { readonly seq: number; readonly prevHash: string }): string =>
+  JSON.stringify([e.seq, e.timestamp, e.specimenId, e.parity, e.purity, e.mutantKill, e.perfRatio, e.sarifFindings, e.keyId, e.signature, e.policyGate, e.policyDetail, e.prevHash]);
+/** Appends one entry, chained to the last: `hash` = SHA-256 of its fields and `prevHash`. Never mutates `entries`. */
+export async function appendLedger(entries: readonly LedgerEntry[], fields: LedgerFields): Promise<LedgerEntry[]> {
+  const last = entries[entries.length - 1];
+  const base = { ...fields, seq: (last?.seq ?? 0) + 1, prevHash: last?.hash ?? LEDGER_GENESIS };
+  const next: LedgerEntry = { ...base, hash: await sha256Hex(chainText(base)) };
+  return [...entries, next].slice(-LEDGER_MAX_ENTRIES);
+}
+/** Recomputes the chain: an edited, reordered or removed entry (other than the oldest ones trimmed away) breaks it. */
+export async function verifyLedger(entries: readonly LedgerEntry[]): Promise<{ readonly intact: boolean; readonly brokenAt?: number }> {
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    if (e === undefined) continue;
+    const expectedPrev = i === 0 ? e.prevHash : (entries[i - 1]?.hash ?? "");
+    if (e.prevHash !== expectedPrev || (i > 0 && e.seq !== (entries[i - 1]?.seq ?? 0) + 1) || e.hash !== (await sha256Hex(chainText(e)))) return { intact: false, brokenAt: e.seq };
+  }
+  return { intact: true };
+}
+/** The downloadable ledger: format, export time, chain head and every entry. */
+export function ledgerJson(entries: readonly LedgerEntry[], now: Date = new Date()): string {
+  return `${JSON.stringify({ format: LEDGER_FORMAT, exportedAt: now.toISOString(), count: entries.length, chainHead: entries[entries.length - 1]?.hash ?? LEDGER_GENESIS, entries }, null, 2)}\n`;
+}
+const SIGNATURE_STATUSES: readonly string[] = ["VERIFIED", "TAMPER DETECTED", "UNSIGNED", "unavailable"];
+/** Entries saved earlier (localStorage): only well-formed ones are kept. */
+export function readLedger(raw: unknown): LedgerEntry[] {
+  const list = isRecord(raw) && Array.isArray(raw["entries"]) ? raw["entries"] : Array.isArray(raw) ? raw : [];
+  const out: LedgerEntry[] = [];
+  for (const e of list) {
+    if (!isRecord(e)) continue;
+    const ok =
+      finite(e["seq"]) && typeof e["timestamp"] === "string" && typeof e["specimenId"] === "string" && (e["parity"] === "PROVEN" || e["parity"] === "NOT PROVEN") && typeof e["purity"] === "string" &&
+      (e["mutantKill"] === null || typeof e["mutantKill"] === "string") && (e["perfRatio"] === null || finite(e["perfRatio"])) && (e["sarifFindings"] === null || finite(e["sarifFindings"])) &&
+      (e["keyId"] === null || typeof e["keyId"] === "string") && typeof e["signature"] === "string" && SIGNATURE_STATUSES.includes(e["signature"]) && (e["policyGate"] === "PASS" || e["policyGate"] === "BLOCKED") &&
+      typeof e["policyDetail"] === "string" && typeof e["prevHash"] === "string" && typeof e["hash"] === "string";
+    if (ok) out.push(e as unknown as LedgerEntry);
+  }
+  return out.slice(-LEDGER_MAX_ENTRIES);
 }

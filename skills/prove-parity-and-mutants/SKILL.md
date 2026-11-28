@@ -75,6 +75,19 @@ and the error type is not compared.
 - For `legacySubclassMeter` (ES5 prototype inheritance and `arguments.apply`) and `legacyPromiseChain`, the exact
   `Object.is` parity and `tsc --strict` gates apply as for any specimen; the mutation audit applies to the first only.
 
+## The fifth pillar: purity (Lazarus V18)
+`POST /api/resurrect` returns a `purityProof` for a proven synchronous specimen, measured in the sandbox on fuzzed inputs:
+- `globalLeaksDetected`: undeclared globals the legacy code assigns (`LAZ008` in the audit), and `globalLeaksEliminated`: the
+  resurrected code runs under `"use strict"` with every leak declared (rule `global-leak-fix`, `let total = 0;`) and adds nothing to
+  `globalThis`;
+- `prototypeSafe`: `Object.prototype` and `Array.prototype` are untouched after both runs;
+- `inputMutationParity`: every input has the identical `Object.is` state after the legacy call and after the resurrected call
+  (`legacyMutatesInput` says the legacy code changed it, which is fine as long as the resurrected code changes it the same way).
+Report `proven: true` only when all three hold. A Studio older than V18, an async specimen and a multi-export module send no proof: say
+"not measured" or "not applicable", never "proven". The built-in specimen `legacyLeakyMutator` shows a leak plus a mutated array; the Naive
+AI strict-mode rewrite of it throws a `ReferenceError`. The Studio export also holds `RESURRECTION_REPORT.html`, an offline report
+with the five-pillar scorecard that a reviewer can open without a Studio.
+
 ## tsc --strict gate and approval
 - Approve a PR export only when all three hold: parity is proven, Lazarus reports `tsc --strict: 0 errors`, and every
   mutant is killed or explained.

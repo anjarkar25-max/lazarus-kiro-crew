@@ -2,7 +2,7 @@ import { jsxs, Fragment, jsx } from "react/jsx-runtime";
 import { useAppApi, useAppInfo, useNotify, useChatLauncher, useAppEvents } from "@kirocrew/app-sdk";
 import { PageHeader, StatCard, Card, CardTitle, Btn, Input, Badge, EmptyState } from "@kirocrew/app-sdk/ui";
 import { Zap, Send, ShieldCheck, Activity, ChevronDown, ChevronRight, CalendarClock, Download } from "lucide-react";
-import { useState, useRef, useCallback, useEffect } from "react";
+import { useState, useRef, useEffect, useCallback } from "react";
 class StudioError extends Error {
   constructor(kind, message, status) {
     super(message);
@@ -205,6 +205,7 @@ async function verifySpecimen(rawUrl, specimen, opts = {}) {
   const signature = isRecord$1(result["certificate"]) ? readSignature(result["certificate"]["signature"]) : void 0;
   const asyncCallback = isRecord$1(result["asyncCallback"]);
   const rules = readRules(result["ruleBlame"]);
+  const purity = readPurity(result["purityProof"]);
   let mutation;
   if (!success) {
     mutation = { ran: false, reason: "Parity was not proven, so there is no verified code to attack." };
@@ -245,7 +246,8 @@ async function verifySpecimen(rawUrl, specimen, opts = {}) {
     modernCode,
     ...signature !== void 0 ? { certificate: signature } : {},
     ...asyncCallback ? { asyncCallback: true } : {},
-    ...rules !== void 0 ? { rules } : {}
+    ...rules !== void 0 ? { rules } : {},
+    ...purity !== void 0 ? { purity } : {}
   };
 }
 const str = (v, fallback = "") => typeof v === "string" ? v : fallback;
@@ -434,7 +436,7 @@ function handoffOf(input) {
   let exorcist;
   if (report === null) exorcist = pendingStage("exorcist", "Exorcist");
   else if (!report.success) {
-    exorcist = { id: "exorcist", label: "Exorcist", status: "failed", facts: ["Object.is parity: NOT PROVEN", ...report.counterexample !== void 0 ? [`counterexample: ${report.counterexample}`] : []] };
+    exorcist = { id: "exorcist", label: "Exorcist", status: "failed", facts: ["Object.is parity: NOT PROVEN", ...report.counterexample !== void 0 ? [`counterexample: ${report.counterexample}`] : [], ...input.policy !== void 0 ? [input.policy.label] : []] };
   } else {
     const m = report.mutation;
     const { naive, perf, cert, tamper } = input;
@@ -444,8 +446,10 @@ function handoffOf(input) {
     facts.push(perf.state === "ok" ? perf.value.skipped ? `Perf Parity: skipped (${perf.value.reason})` : `Perf Parity: ${perfLabel(perf.value)} (${perf.value.verdict})` : `Perf Parity: ${perf.state === "skipped" ? `not run (${perf.reason})` : perf.state === "error" ? `unavailable (${perf.error})` : "measuring"}`);
     facts.push(cert.state === "ok" ? cert.value.valid ? "Ed25519: VERIFIED" : "Ed25519: TAMPER DETECTED" : cert.state === "skipped" ? "Ed25519: UNSIGNED" : cert.state === "error" ? `Ed25519: unavailable (${cert.error})` : "Ed25519: verifying");
     if (tamper.state === "ok") facts.push(tamper.value.detected ? "1-byte tamper: detected" : "1-byte tamper: NOT detected");
+    facts.push(report.purity !== void 0 ? `Purity: ${report.purity.proven ? "PROVEN" : "NOT PROVEN"} (${purityLine(report.purity)})` : `Purity: ${purityVerdict(report)}`);
+    if (input.policy !== void 0) facts.push(input.policy.label);
     const inFlight = busy || [naive, perf, cert].some((e) => e.state === "running" || e.state === "idle");
-    const bad = cert.state === "ok" && !cert.value.valid || m.ran && !m.baselineVerified || tamper.state === "ok" && !tamper.value.detected;
+    const bad = cert.state === "ok" && !cert.value.valid || m.ran && !m.baselineVerified || tamper.state === "ok" && !tamper.value.detected || report.purity !== void 0 && !report.purity.proven || input.policy !== void 0 && !input.policy.pass;
     const warn = m.ran && m.survived > 0 || cert.state === "skipped" || cert.state === "error" || naive.state === "error" || perf.state === "error" || perf.state === "ok" && !perf.value.skipped && perf.value.verdict === "slower";
     exorcist = { id: "exorcist", label: "Exorcist", status: inFlight ? "running" : bad ? "failed" : warn ? "warn" : "done", facts };
   }
@@ -465,6 +469,138 @@ function studioLabLink(rawUrl, specimen) {
   for (const b of bytes) bin += String.fromCharCode(b);
   const hash = "#specimen=" + btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
   return hash.length > MAX_LINK_CHARS ? void 0 : `${base}/${hash}`;
+}
+function readPurity(v) {
+  if (!isRecord$1(v)) return void 0;
+  const leaks = v["globalLeaksDetected"];
+  if (!Array.isArray(leaks) || !leaks.every((x) => typeof x === "string")) return void 0;
+  const flag = (k) => typeof v[k] === "boolean" ? v[k] : void 0;
+  const eliminated = flag("globalLeaksEliminated");
+  const prototypeSafe = flag("prototypeSafe");
+  const mutationParity = flag("inputMutationParity");
+  if (eliminated === void 0 || prototypeSafe === void 0 || mutationParity === void 0) return void 0;
+  return {
+    globalLeaksDetected: leaks,
+    globalLeaksEliminated: eliminated,
+    prototypeSafe,
+    inputMutationParity: mutationParity,
+    legacyMutatesInput: v["legacyMutatesInput"] === true,
+    samples: finite(v["samples"]) ? v["samples"] : 0,
+    proven: v["proven"] === true && eliminated && prototypeSafe && mutationParity
+  };
+}
+function purityApplies(report) {
+  return report.asyncCallback !== true && !(!report.mutation.ran && /^Multi-export module/.test(report.mutation.reason));
+}
+function purityVerdict(report) {
+  if (report.purity !== void 0) return report.purity.proven ? "PROVEN" : "NOT PROVEN";
+  return purityApplies(report) ? "not measured" : "n/a";
+}
+function purityLine(p) {
+  const n = p.globalLeaksDetected.length;
+  const leaks = n === 0 ? "No global leak" : `${p.globalLeaksEliminated ? "Fixed" : "STILL LEAKING"} ${n} leak${n === 1 ? "" : "s"} (${p.globalLeaksDetected.join(", ")})`;
+  return `${leaks} · prototypes ${p.prototypeSafe ? "untouched" : "POLLUTED"} · inputs ${p.inputMutationParity ? "identical" : "DIFFER"}${p.legacyMutatesInput ? " (legacy mutates them)" : ""}`;
+}
+const DEFAULT_POLICY = { requireFullMutantKill: false, blockOnGlobalLeaks: false, readOnlyNightlyAudit: false };
+function readPolicy(v) {
+  if (!isRecord$1(v)) return DEFAULT_POLICY;
+  return { requireFullMutantKill: v["requireFullMutantKill"] === true, blockOnGlobalLeaks: v["blockOnGlobalLeaks"] === true, readOnlyNightlyAudit: v["readOnlyNightlyAudit"] === true };
+}
+const NIGHTLY_AUDIT_PROMPT = "Run the nightly Lazarus legacy audit. Read the lazarus-crew app config (targetLegacyDir, lazarusStudioUrl). Scan every .js and .cjs file under targetLegacyDir (skip node_modules): list the files that still use var, x | 0 truncation, constructor + prototype pairs, arguments, loose == or require()/module.exports, and map the relative require('./...') graph. Flag files that require packages or Node built-ins, because they cannot run in the Lazarus sandbox. Do not modify any file and do not run legacy code on this machine. Post a short report: counts per pattern, the riskiest files first, and the next files to hand to lazarus-necromancer.";
+const WRITE_ACTION = /\b(commit|push|delete|overwrite|rewrite the|write (to|the|a) (file|files)|apply (the )?patch|git (add|commit|push)|create a (pull request|pr)|open a (pull request|pr))\b/i;
+function isReadOnlyPrompt(text) {
+  return /do not modify/i.test(text) && !WRITE_ACTION.test(text);
+}
+function evaluatePolicy(policy, run) {
+  const { report } = run;
+  const reasons = [];
+  const notes = [];
+  if (!report.success) reasons.push("parity not proven");
+  const m = report.mutation;
+  if (policy.requireFullMutantKill && report.success) {
+    if (m.ran) {
+      if (!m.baselineVerified) reasons.push("mutant audit baseline not verified");
+      else if (m.total === 0) reasons.push("no mutant could be generated, so 100% kill is unproven");
+      else if (m.killed < m.total) reasons.push(`${m.total - m.killed} of ${m.total} mutants survived`);
+    } else if (report.asyncCallback === true || /^Multi-export module/.test(m.reason)) {
+      notes.push("mutant kill: not applicable (the Studio audits single synchronous functions)");
+    } else {
+      reasons.push(`mutant audit not run (${m.reason})`);
+    }
+  }
+  if (policy.blockOnGlobalLeaks && report.success) {
+    if (report.purity !== void 0) {
+      if (!report.purity.globalLeaksEliminated) reasons.push(`undeclared global leak remains: ${report.purity.globalLeaksDetected.join(", ") || "unknown"}`);
+    } else if (purityApplies(report)) {
+      reasons.push("purity not measured (this Studio predates Lazarus V18)");
+    } else {
+      notes.push("global leaks: not applicable (async or multi-export specimen)");
+    }
+  }
+  if (policy.readOnlyNightlyAudit) {
+    const prompt = run.nightlyPrompt ?? NIGHTLY_AUDIT_PROMPT;
+    if (!isReadOnlyPrompt(prompt)) reasons.push("the nightly audit prompt is not read-only");
+  }
+  const pass = reasons.length === 0;
+  return { pass, reasons, notes, label: pass ? "Policy Gate: PASS" : `Policy Gate: BLOCKED (${reasons.join("; ")})` };
+}
+const LEDGER_FILE = "lazarus-audit-ledger.json";
+const LEDGER_FORMAT = "lazarus-crew-ledger/v1";
+const LEDGER_GENESIS = "0".repeat(64);
+function buildLedgerEntry(run) {
+  const { report, cert, perf } = run;
+  const signature = cert.state === "ok" ? cert.value.valid ? "VERIFIED" : "TAMPER DETECTED" : cert.state === "skipped" ? "UNSIGNED" : "unavailable";
+  const keyId = cert.state === "ok" && cert.value.keyId !== "" ? cert.value.keyId : report.certificate?.keyId ?? null;
+  return {
+    timestamp: run.now.toISOString(),
+    specimenId: run.specimenId,
+    parity: report.success ? "PROVEN" : "NOT PROVEN",
+    purity: purityVerdict(report),
+    mutantKill: report.mutation.ran ? `${report.mutation.killed}/${report.mutation.total}` : null,
+    perfRatio: perf.state === "ok" && !perf.value.skipped ? perf.value.ratio : null,
+    sarifFindings: run.sarifFindings,
+    keyId: keyId === "" ? null : keyId,
+    signature,
+    policyGate: run.gate.pass ? "PASS" : "BLOCKED",
+    policyDetail: run.gate.label
+  };
+}
+async function sha256Hex(text) {
+  const subtle = globalThis.crypto?.subtle;
+  if (subtle === void 0) throw new StudioError("invalid-input", "This environment has no WebCrypto, so the ledger cannot be hash-chained.");
+  const digest = new Uint8Array(await subtle.digest("SHA-256", new TextEncoder().encode(text)));
+  return Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+const chainText = (e) => JSON.stringify([e.seq, e.timestamp, e.specimenId, e.parity, e.purity, e.mutantKill, e.perfRatio, e.sarifFindings, e.keyId, e.signature, e.policyGate, e.policyDetail, e.prevHash]);
+async function appendLedger(entries, fields) {
+  const last = entries[entries.length - 1];
+  const base = { ...fields, seq: (last?.seq ?? 0) + 1, prevHash: last?.hash ?? LEDGER_GENESIS };
+  const next = { ...base, hash: await sha256Hex(chainText(base)) };
+  return [...entries, next].slice(-500);
+}
+async function verifyLedger(entries) {
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    if (e === void 0) continue;
+    const expectedPrev = i === 0 ? e.prevHash : entries[i - 1]?.hash ?? "";
+    if (e.prevHash !== expectedPrev || i > 0 && e.seq !== (entries[i - 1]?.seq ?? 0) + 1 || e.hash !== await sha256Hex(chainText(e))) return { intact: false, brokenAt: e.seq };
+  }
+  return { intact: true };
+}
+function ledgerJson(entries, now = /* @__PURE__ */ new Date()) {
+  return `${JSON.stringify({ format: LEDGER_FORMAT, exportedAt: now.toISOString(), count: entries.length, chainHead: entries[entries.length - 1]?.hash ?? LEDGER_GENESIS, entries }, null, 2)}
+`;
+}
+const SIGNATURE_STATUSES = ["VERIFIED", "TAMPER DETECTED", "UNSIGNED", "unavailable"];
+function readLedger(raw) {
+  const list = isRecord$1(raw) && Array.isArray(raw["entries"]) ? raw["entries"] : Array.isArray(raw) ? raw : [];
+  const out = [];
+  for (const e of list) {
+    if (!isRecord$1(e)) continue;
+    const ok = finite(e["seq"]) && typeof e["timestamp"] === "string" && typeof e["specimenId"] === "string" && (e["parity"] === "PROVEN" || e["parity"] === "NOT PROVEN") && typeof e["purity"] === "string" && (e["mutantKill"] === null || typeof e["mutantKill"] === "string") && (e["perfRatio"] === null || finite(e["perfRatio"])) && (e["sarifFindings"] === null || finite(e["sarifFindings"])) && (e["keyId"] === null || typeof e["keyId"] === "string") && typeof e["signature"] === "string" && SIGNATURE_STATUSES.includes(e["signature"]) && (e["policyGate"] === "PASS" || e["policyGate"] === "BLOCKED") && typeof e["policyDetail"] === "string" && typeof e["prevHash"] === "string" && typeof e["hash"] === "string";
+    if (ok) out.push(e);
+  }
+  return out.slice(-500);
 }
 const SPECIMENS = [
   {
@@ -504,6 +640,14 @@ const SPECIMENS = [
     code: '// Legacy Promise chain (ES2015 era): load a level, format it, and recover from a range error with .catch\nfunction loadLevel(raw) {\n  return new Promise(function (resolve, reject) {\n    var level = parseInt(raw, 10);\n    if (isNaN(level)) reject(new TypeError("Level must be a number: " + raw));\n    else if (level < 0 || level > 100) reject(new RangeError("Level out of range: " + level));\n    else setTimeout(function () { resolve(level); }, 0);\n  });\n}\n\nfunction legacyPromiseChain(text) {\n  if (typeof text !== "string") return Promise.reject(new TypeError("Level must be a string"));\n  return loadLevel(text)\n    .then(function (level) {\n      return { level: level, band: level >= 50 ? "high" : "low" };\n    })\n    .catch(function (err) {\n      if (err instanceof RangeError) return { level: 100, band: "clamped" };\n      throw err;\n    });\n}\n\nmodule.exports = legacyPromiseChain;',
     schema: { text: "string" },
     note: "A .then().catch() Promise chain becomes async/await with try/catch; both the resolved and the rejected settlements are fuzzed. The mutation audit, the Naive AI trap and Performance Parity apply to synchronous specimens only."
+  },
+  {
+    id: "legacyLeakyMutator",
+    label: "legacyLeakyMutator",
+    name: "legacyLeakyMutator",
+    code: "// ES5 reducer: leaks its accumulator onto the global object and mutates the array it was given\nfunction legacyLeakyMutator(list, factor) {\n  total = 0;\n  if (!Array.isArray(list)) return total;\n  for (var i = 0; i < list.length; i++) {\n    list[i] = list[i] * factor;\n    total = total + list[i];\n  }\n  return total;\n}\n\nmodule.exports = legacyLeakyMutator;",
+    schema: { list: "json", factor: "integer" },
+    note: "ES5 purity trap: total = 0 leaks onto the global object (a ReferenceError in strict ES2022) and the loop mutates the array it was given. Lazarus declares the variable with let (global-leak-fix) and proves Object.is parity, zero global leaks, untouched prototypes and identical input state. The Naive AI strict-mode rewrite throws."
   }
 ];
 const APP = "lazarus-crew";
@@ -519,7 +663,23 @@ const SKILLS = [
   { name: "resurrect-repo", triggers: "resurrect, legacy, commonjs, es5, modernize" },
   { name: "prove-parity-and-mutants", triggers: "parity, mutation, exorcist, fuzz, tsc" }
 ];
-const DEFAULT_CONFIG = { lazarusStudioUrl: DEFAULT_STUDIO_URL, targetLegacyDir: "./src" };
+const DEFAULT_CONFIG = { lazarusStudioUrl: DEFAULT_STUDIO_URL, targetLegacyDir: "./src", policy: DEFAULT_POLICY };
+const LEDGER_KEY = "lazarus-crew:audit-ledger:v1";
+function loadLedger() {
+  try {
+    const text = globalThis.localStorage?.getItem(LEDGER_KEY);
+    return text === null || text === void 0 ? [] : readLedger(JSON.parse(text));
+  } catch {
+    return [];
+  }
+}
+function storeLedger(entries) {
+  try {
+    if (entries.length === 0) globalThis.localStorage?.removeItem(LEDGER_KEY);
+    else globalThis.localStorage?.setItem(LEDGER_KEY, JSON.stringify(entries));
+  } catch {
+  }
+}
 const isRecord = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 const errorText = (err) => err instanceof Error ? err.message : String(err);
 function readConfig(data) {
@@ -527,7 +687,8 @@ function readConfig(data) {
   if (!isRecord(src)) return DEFAULT_CONFIG;
   return {
     lazarusStudioUrl: typeof src["lazarusStudioUrl"] === "string" && src["lazarusStudioUrl"] !== "" ? src["lazarusStudioUrl"] : DEFAULT_CONFIG.lazarusStudioUrl,
-    targetLegacyDir: typeof src["targetLegacyDir"] === "string" && src["targetLegacyDir"] !== "" ? src["targetLegacyDir"] : DEFAULT_CONFIG.targetLegacyDir
+    targetLegacyDir: typeof src["targetLegacyDir"] === "string" && src["targetLegacyDir"] !== "" ? src["targetLegacyDir"] : DEFAULT_CONFIG.targetLegacyDir,
+    policy: readPolicy(src["policy"])
   };
 }
 function readCron(data) {
@@ -536,7 +697,8 @@ function readCron(data) {
   if (!isRecord(job)) return { found: false, paused: true, schedule: CRON_EXPR };
   const paused = job["enabled"] === false || job["paused"] === true || job["status"] === "paused";
   const next = job["next_run"] ?? job["nextRun"];
-  return { found: true, paused, schedule: typeof job["cron_expr"] === "string" ? job["cron_expr"] : CRON_EXPR, ...typeof next === "string" ? { nextRun: next } : {} };
+  const message = job["message"] ?? job["prompt"];
+  return { found: true, paused, schedule: typeof job["cron_expr"] === "string" ? job["cron_expr"] : CRON_EXPR, ...typeof next === "string" ? { nextRun: next } : {}, ...typeof message === "string" && message !== "" ? { message } : {} };
 }
 const IDLE = { state: "idle" };
 const STEP_LABEL = { scan: "Scanning (POST /api/scan)", resurrect: "Resurrecting + fuzzing (POST /api/resurrect)", audit: "Mutation audit (POST /api/mutation-audit)", done: "Done" };
@@ -568,6 +730,26 @@ function LazarusCrewPage() {
   const [sarifOpen, setSarifOpen] = useState(false);
   const [sarifSource, setSarifSource] = useState("specimen");
   const [sarif, setSarif] = useState(IDLE);
+  const [gate, setGate] = useState(null);
+  const [policyNote, setPolicyNote] = useState("");
+  const [ledger, setLedger] = useState(loadLedger);
+  const [ledgerNote, setLedgerNote] = useState("");
+  const [ledgerIntact, setLedgerIntact] = useState(true);
+  const ledgerRef = useRef(ledger);
+  const sarifLatest = useRef(sarif);
+  sarifLatest.current = sarif;
+  const sarifCodeRef = useRef(null);
+  const policyRef = useRef(config.policy);
+  policyRef.current = config.policy;
+  const nightlyRef = useRef(void 0);
+  nightlyRef.current = cron.state === "ok" ? cron.value.message : void 0;
+  useEffect(() => {
+    let live = true;
+    void verifyLedger(ledger).then((v) => live && setLedgerIntact(v.intact));
+    return () => {
+      live = false;
+    };
+  }, [ledger]);
   const sarifRef = useRef(null);
   const abortRef = useRef(null);
   const extrasRef = useRef(null);
@@ -612,6 +794,9 @@ function LazarusCrewPage() {
       sarifRef.current?.abort();
     };
   }, [refreshHealth]);
+  async function persistConfig(next) {
+    await apiRef.current.put(CONFIG_PATH, next);
+  }
   async function saveConfig() {
     let url;
     try {
@@ -625,9 +810,9 @@ function LazarusCrewPage() {
       setConfigNote("targetLegacyDir must be a relative path inside the project (no .. segments).");
       return;
     }
-    const next = { lazarusStudioUrl: url, targetLegacyDir: dir };
+    const next = { lazarusStudioUrl: url, targetLegacyDir: dir, policy: config.policy };
     try {
-      await apiRef.current.put(CONFIG_PATH, next);
+      await persistConfig(next);
       setConfig(next);
       setDraft(next);
       setConfigNote("Saved.");
@@ -655,6 +840,7 @@ function LazarusCrewPage() {
     setTamper(IDLE);
     setStarted(false);
     setReached(null);
+    setGate(null);
   }
   async function runExtras(r, url) {
     extrasRef.current?.abort();
@@ -662,6 +848,8 @@ function LazarusCrewPage() {
     extrasRef.current = ctl;
     const specimen = { name, code, ...schema !== void 0 ? { schema } : {} };
     const live = () => !ctl.signal.aborted;
+    let perfFinal = IDLE;
+    let certFinal = IDLE;
     if (r.asyncCallback === true) setNaive({ state: "skipped", reason: "Error-first callback specimen: the Naive AI comparison covers synchronous specimens." });
     else {
       setNaive({ state: "running" });
@@ -677,22 +865,28 @@ function LazarusCrewPage() {
       setPerf({ state: "running" });
       try {
         const value = await perfParity(url, { legacyCode: code, modernCode: r.modernCode, ...isFlatSchema(r.schema) ? { schema: r.schema } : {} }, { signal: ctl.signal });
-        if (live()) setPerf({ state: "ok", value });
+        perfFinal = { state: "ok", value };
+        if (live()) setPerf(perfFinal);
       } catch (err) {
         if (live()) setPerf({ state: "error", error: errorText(err) });
       }
     }
     if (r.certificate === void 0) {
       if (live()) setCert({ state: "skipped", reason: "This Studio sent no Ed25519 signature (it predates Lazarus V13), so the certificate cannot be verified." });
+      certFinal = { state: "skipped", reason: "unsigned" };
+      if (live()) await finishRun(r, certFinal, perfFinal);
       return;
     }
     if (live()) setCert({ state: "running" });
     try {
       const value = await verifyCertificate(url, { signature: r.certificate, resurrectedCode: r.modernCode, legacyCode: code }, { signal: ctl.signal });
-      if (live()) setCert({ state: "ok", value });
+      certFinal = { state: "ok", value };
+      if (live()) setCert(certFinal);
     } catch (err) {
-      if (live()) setCert({ state: "error", error: errorText(err) });
+      certFinal = { state: "error", error: errorText(err) };
+      if (live()) setCert(certFinal);
     }
+    if (live()) await finishRun(r, certFinal, perfFinal);
   }
   async function runTamper() {
     if (report === null || report.certificate === void 0) return;
@@ -706,6 +900,51 @@ function LazarusCrewPage() {
     } catch (err) {
       if (!ctl.signal.aborted) setTamper({ state: "error", error: errorText(err) });
     }
+  }
+  async function finishRun(r, certFinal, perfFinal) {
+    const verdict = evaluatePolicy(policyRef.current, { report: r, nightlyPrompt: nightlyRef.current });
+    setGate(verdict);
+    const audit = sarifLatest.current;
+    const sarifFindings = audit.state === "ok" && audit.value.source.kind === "code" && sarifCodeRef.current === code ? audit.value.total : null;
+    const specimenId = SPECIMENS.find((s) => s.code === code)?.id ?? `custom:${name.trim() || "specimen"}`;
+    try {
+      const fields = buildLedgerEntry({ now: /* @__PURE__ */ new Date(), specimenId, report: r, cert: certFinal, perf: perfFinal, sarifFindings, gate: verdict });
+      const next = await appendLedger(ledgerRef.current, fields);
+      ledgerRef.current = next;
+      setLedger(next);
+      storeLedger(next);
+      setLedgerNote("");
+    } catch (err) {
+      setLedgerNote("Ledger entry not written: " + errorText(err));
+    }
+  }
+  async function savePolicy(key, on) {
+    const policy = { ...config.policy, [key]: on };
+    const next = { ...config, policy };
+    setConfig(next);
+    setDraft((d) => ({ ...d, policy }));
+    try {
+      await persistConfig(next);
+      setPolicyNote("Saved with the app settings.");
+    } catch (err) {
+      setPolicyNote("Applied for this session only, could not save: " + errorText(err));
+    }
+  }
+  function exportLedger() {
+    const url = URL.createObjectURL(new Blob([ledgerJson(ledgerRef.current)], { type: "application/json" }));
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = LEDGER_FILE;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4e3);
+  }
+  function clearLedger() {
+    ledgerRef.current = [];
+    setLedger([]);
+    storeLedger([]);
+    setLedgerNote("Ledger cleared.");
   }
   function dispatch(agent) {
     if (code.trim() === "") {
@@ -745,6 +984,7 @@ ${code}
       setReport(r);
       notify(r.success ? `Parity proven for ${r.name}` : `Parity NOT proven for ${r.name}`);
       if (r.success) void runExtras(r, config.lazarusStudioUrl);
+      else void finishRun(r, { state: "skipped", reason: "parity not proven, nothing was signed" }, IDLE);
     } catch (err) {
       if (ctl.signal.aborted && !(err instanceof StudioError && err.kind === "timeout")) return;
       setVerifyError(errorText(err));
@@ -760,6 +1000,7 @@ ${code}
     const ctl = new AbortController();
     sarifRef.current = ctl;
     setSarif({ state: "running" });
+    sarifCodeRef.current = sarifSource === "specimen" ? code : null;
     try {
       const value = await auditSarif(config.lazarusStudioUrl, sarifSource === "specimen" ? { code } : { example: sarifSource }, { signal: ctl.signal });
       if (!ctl.signal.aborted) setSarif({ state: "ok", value });
@@ -768,7 +1009,7 @@ ${code}
     }
   }
   const busy = step !== null;
-  const stages = handoffOf({ started, busy, reached, error: verifyError, report, naive, perf, cert, tamper });
+  const stages = handoffOf({ started, busy, reached, error: verifyError, report, naive, perf, cert, tamper, policy: gate ?? void 0 });
   const link = studioLabLink(config.lazarusStudioUrl, { name, code });
   const statusValue = status.state === "loading" ? "..." : status.state === "error" ? "Unavailable" : "Online";
   const statusDetail = status.state === "ok" ? [typeof status.value["version"] === "string" ? `v${status.value["version"]}` : "", typeof status.value["provider"] === "string" ? status.value["provider"] : ""].filter(Boolean).join(" · ") : status.state === "error" ? status.error : "";
@@ -837,6 +1078,7 @@ ${code}
         ] }),
         verifyError !== "" && /* @__PURE__ */ jsx("p", { className: "text-xs mt-3", role: "alert", style: { color: "#ef4444" }, children: verifyError }),
         started && /* @__PURE__ */ jsx(HandoffBar, { stages }),
+        report !== null && gate !== null && /* @__PURE__ */ jsx(PolicyBadge, { gate }),
         report !== null && /* @__PURE__ */ jsx(VerifyResult, { report, naive, perf, cert, tamper, onTamper: () => void runTamper() })
       ] }),
       /* @__PURE__ */ jsxs(Card, { className: "mb-6", children: [
@@ -845,6 +1087,17 @@ ${code}
           "SARIF 2.1.0 Risk Audit"
         ] }) }),
         sarifOpen && /* @__PURE__ */ jsx(SarifPanel, { id: "sarif-panel", source: sarifSource, onSource: setSarifSource, audit: sarif, onRun: () => void runSarif() })
+      ] }),
+      /* @__PURE__ */ jsxs(Card, { className: "mb-6", children: [
+        /* @__PURE__ */ jsxs(CardTitle, { children: [
+          /* @__PURE__ */ jsx(ShieldCheck, { size: 16, className: "inline mr-2" }),
+          "Crew Guardrail Policies"
+        ] }),
+        /* @__PURE__ */ jsx(PolicyPanel, { policy: config.policy, onChange: (key, on) => void savePolicy(key, on), note: policyNote })
+      ] }),
+      /* @__PURE__ */ jsxs(Card, { className: "mb-6", children: [
+        /* @__PURE__ */ jsx(CardTitle, { children: "Signed Verification Audit Ledger" }),
+        /* @__PURE__ */ jsx(LedgerPanel, { entries: ledger, intact: ledgerIntact, note: ledgerNote, onExport: exportLedger, onClear: clearLedger })
       ] }),
       /* @__PURE__ */ jsxs("div", { className: "grid gap-3.5 grid-cols-[repeat(auto-fit,minmax(320px,1fr))]", children: [
         /* @__PURE__ */ jsxs(Card, { children: [
@@ -1174,12 +1427,94 @@ function VerifyResult({
     !m.ran && /* @__PURE__ */ jsx("p", { className: "text-muted", children: m.reason }),
     /* @__PURE__ */ jsx(NaiveTrap, { naive }),
     /* @__PURE__ */ jsx(PerfParityBlock, { perf }),
+    /* @__PURE__ */ jsx(PurityBlock, { report }),
     /* @__PURE__ */ jsx(Signature, { report, cert, tamper, onTamper }),
     /* @__PURE__ */ jsxs("p", { className: "text-muted text-xs", children: [
       "Schema: ",
       JSON.stringify(report.schema)
     ] }),
     report.modernCode !== "" && /* @__PURE__ */ jsx("pre", { className: "text-xs font-mono overflow-auto max-h-64 rounded-md border border-border p-3", children: report.modernCode })
+  ] });
+}
+const POLICIES = [
+  { key: "requireFullMutantKill", label: "Require 100% mutant kill before PR export", hint: "Blocks the gate when a mutant survives, the audit baseline is unverified or the audit failed. Async and multi-export specimens are not audited by the Studio." },
+  { key: "blockOnGlobalLeaks", label: "Flag/fail if undeclared global leaks remain unfixed", hint: "Blocks when the purity proof says a leaked global is still there, or when a synchronous specimen has no purity proof (a Studio older than V18)." },
+  { key: "readOnlyNightlyAudit", label: "Keep scheduled weekday audit strictly read-only", hint: "Blocks when the nightly audit's prompt asks for anything but reading (the prompt must say Do not modify and ask for no write action)." }
+];
+function PolicyPanel({ policy, onChange, note }) {
+  return /* @__PURE__ */ jsxs("div", { className: "text-sm space-y-2", "data-testid": "policy-panel", children: [
+    /* @__PURE__ */ jsx("p", { className: "text-xs text-muted", children: "Evaluated after every live verification against what the Studio returned. Saved with the app settings." }),
+    POLICIES.map((p) => /* @__PURE__ */ jsxs("label", { className: "flex items-start gap-2 text-xs", title: p.hint, children: [
+      /* @__PURE__ */ jsx("input", { type: "checkbox", checked: policy[p.key], onChange: (e) => onChange(p.key, e.target.checked), "aria-label": p.label }),
+      /* @__PURE__ */ jsxs("span", { children: [
+        /* @__PURE__ */ jsx("span", { className: "font-bold", children: p.label }),
+        /* @__PURE__ */ jsx("span", { className: "block text-muted", children: p.hint })
+      ] })
+    ] }, p.key)),
+    note !== "" && /* @__PURE__ */ jsx("p", { className: "text-xs text-muted", children: note })
+  ] });
+}
+function PolicyBadge({ gate }) {
+  return /* @__PURE__ */ jsx("div", { className: "flex flex-wrap gap-2 items-center mt-3", "data-testid": "policy-gate", "data-pass": gate.pass ? "true" : "false", children: /* @__PURE__ */ jsx(Badge, { title: gate.notes.join("; "), children: gate.label }) });
+}
+function PurityBlock({ report }) {
+  const verdict = purityVerdict(report);
+  const p = report.purity;
+  return /* @__PURE__ */ jsxs("div", { className: "text-xs space-y-1", "data-testid": "purity", children: [
+    /* @__PURE__ */ jsxs("div", { className: "flex flex-wrap gap-2", children: [
+      /* @__PURE__ */ jsx(Badge, { title: "Global leaks, prototype safety and input-mutation parity, measured in the Studio sandbox", children: `Purity: ${verdict}` }),
+      p !== void 0 && /* @__PURE__ */ jsx(Badge, { children: p.globalLeaksEliminated ? `leaks eliminated (${p.globalLeaksDetected.length} detected)` : "leaks NOT eliminated" }),
+      p !== void 0 && /* @__PURE__ */ jsx(Badge, { children: p.prototypeSafe ? "prototypes safe" : "prototype polluted" }),
+      p !== void 0 && /* @__PURE__ */ jsx(Badge, { children: p.inputMutationParity ? "input mutation parity" : "input state differs" })
+    ] }),
+    p !== void 0 && /* @__PURE__ */ jsxs("p", { className: "text-muted", children: [
+      purityLine(p),
+      " ",
+      DOT,
+      " ",
+      p.samples,
+      " sandboxed samples"
+    ] }),
+    p === void 0 && verdict === "not measured" && /* @__PURE__ */ jsx("p", { className: "text-muted", children: "This Studio sent no purity proof (it predates Lazarus V18), so the pillar is not measured." }),
+    p === void 0 && verdict === "n/a" && /* @__PURE__ */ jsx("p", { className: "text-muted", children: "The purity audit covers synchronous specimens." })
+  ] });
+}
+function LedgerPanel({ entries, intact, note, onExport, onClear }) {
+  return /* @__PURE__ */ jsxs("div", { className: "text-sm space-y-2", "data-testid": "ledger", children: [
+    /* @__PURE__ */ jsxs("p", { className: "text-xs text-muted", children: [
+      "One hash-chained entry per live verification: ",
+      entries.length,
+      " recorded",
+      entries.length > 0 ? intact ? ", chain intact" : ", CHAIN BROKEN" : "",
+      ". Kept in this browser only."
+    ] }),
+    /* @__PURE__ */ jsxs("div", { className: "flex flex-wrap gap-2 items-center", children: [
+      /* @__PURE__ */ jsxs(Btn, { onClick: onExport, disabled: entries.length === 0, children: [
+        /* @__PURE__ */ jsx(Download, { size: 14, className: "inline mr-1" }),
+        "Export Ledger (.json)"
+      ] }),
+      /* @__PURE__ */ jsx(Btn, { onClick: onClear, disabled: entries.length === 0, children: "Clear" }),
+      note !== "" && /* @__PURE__ */ jsx("span", { className: "text-xs text-muted", children: note })
+    ] }),
+    entries.length > 0 && /* @__PURE__ */ jsx("div", { className: "overflow-x-auto", children: /* @__PURE__ */ jsxs("table", { className: "w-full text-xs text-left", children: [
+      /* @__PURE__ */ jsx("thead", { children: /* @__PURE__ */ jsx("tr", { className: "text-muted", children: ["#", "Time", "Specimen", "Parity", "Purity", "Mutants", "Perf", "SARIF", "Ed25519", "Policy Gate"].map((h) => /* @__PURE__ */ jsx("th", { className: "pr-3 py-1 whitespace-nowrap", children: h }, h)) }) }),
+      /* @__PURE__ */ jsx("tbody", { children: [...entries].reverse().slice(0, 12).map((e) => /* @__PURE__ */ jsxs("tr", { "data-testid": "ledger-row", children: [
+        /* @__PURE__ */ jsx("td", { className: "pr-3 py-1", children: e.seq }),
+        /* @__PURE__ */ jsx("td", { className: "pr-3 py-1 whitespace-nowrap", children: e.timestamp.slice(11, 19) }),
+        /* @__PURE__ */ jsx("td", { className: "pr-3 py-1 whitespace-nowrap", children: e.specimenId }),
+        /* @__PURE__ */ jsx("td", { className: "pr-3 py-1", children: e.parity }),
+        /* @__PURE__ */ jsx("td", { className: "pr-3 py-1", children: e.purity }),
+        /* @__PURE__ */ jsx("td", { className: "pr-3 py-1", children: e.mutantKill ?? "-" }),
+        /* @__PURE__ */ jsx("td", { className: "pr-3 py-1", children: e.perfRatio === null ? "-" : `${e.perfRatio.toFixed(2)}x` }),
+        /* @__PURE__ */ jsx("td", { className: "pr-3 py-1", children: e.sarifFindings ?? "-" }),
+        /* @__PURE__ */ jsxs("td", { className: "pr-3 py-1 whitespace-nowrap", children: [
+          e.keyId ?? "-",
+          " ",
+          e.signature
+        ] }),
+        /* @__PURE__ */ jsx("td", { className: "pr-3 py-1", title: e.policyDetail, children: e.policyGate })
+      ] }, e.seq)) })
+    ] }) })
   ] });
 }
 export {
