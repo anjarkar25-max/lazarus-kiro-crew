@@ -50,6 +50,7 @@ import {
   type VerifyReport,
   type VerifyStep,
 } from "./lazarus-client.js";
+import { simulateHookGate, type HookGateResult } from "./hook-gate.js";
 import { SPECIMENS } from "./specimens.js";
 
 const APP = "lazarus-crew";
@@ -162,6 +163,7 @@ export default function LazarusCrewPage() {
   const [sarif, setSarif] = useState<Extra<SarifAudit>>(IDLE);
   const [gate, setGate] = useState<PolicyVerdict | null>(null);
   const [policyNote, setPolicyNote] = useState("");
+  const [hookTested, setHookTested] = useState(false);
   const [ledger, setLedger] = useState<LedgerEntry[]>(loadLedger);
   const [ledgerNote, setLedgerNote] = useState("");
   const [ledgerIntact, setLedgerIntact] = useState(true);
@@ -280,6 +282,7 @@ export default function LazarusCrewPage() {
     setStarted(false);
     setReached(null);
     setGate(null);
+    setHookTested(false);
   }
   /** Naive AI trap and Ed25519 verification: separate Studio calls that follow a successful verification. */
   async function runExtras(r: VerifyReport, url: string): Promise<void> {
@@ -557,6 +560,12 @@ export default function LazarusCrewPage() {
             Crew Guardrail Policies
           </CardTitle>
           <PolicyPanel policy={config.policy} onChange={(key, on) => void savePolicy(key, on)} note={policyNote} />
+          <HookGateTester
+            hasReport={report !== null}
+            certPending={cert.state === "idle" || cert.state === "running"}
+            result={hookTested && report !== null ? simulateHookGate({ legacyCode: code, report, cert, policy: config.policy }) : null}
+            onTest={() => setHookTested(true)}
+          />
         </Card>
 
         <Card className="mb-6">
@@ -893,6 +902,34 @@ function PolicyPanel({ policy, onChange, note }: { policy: CrewPolicy; onChange:
         </label>
       ))}
       {note !== "" && <p className="text-xs text-muted">{note}</p>}
+    </div>
+  );
+}
+/**
+ * `Test PreToolUse Hook`: runs the evaluator of hooks/pretooluse-lazarus-gate.mjs on the active specimen, once as the legacy code
+ * (no proof flags) and once as the resurrected code with the live run's proof flags.
+ */
+function HookGateTester({ hasReport, certPending, result, onTest }: { hasReport: boolean; certPending: boolean; result: HookGateResult | null; onTest: () => void }) {
+  return (
+    <div className="mt-3 text-xs space-y-1" data-testid="hook-gate">
+      <div className="flex flex-wrap gap-2 items-center">
+        <Btn onClick={onTest} disabled={!hasReport} title="Runs the same policy as hooks/pretooluse-lazarus-gate.mjs on this specimen">
+          Test PreToolUse Hook
+        </Btn>
+        <span className="text-muted">Matcher * · node hooks/pretooluse-lazarus-gate.mjs · fails closed</span>
+      </div>
+      {!hasReport && <p className="text-muted">Verify the specimen live first: the test needs the resurrected code and its proofs.</p>}
+      {result !== null && (
+        <div className="space-y-1" data-testid="hook-gate-result">
+          <p data-testid="hook-gate-before" data-exit={String(result.before.exit)}>
+            <span className="font-bold">Before Resurrection:</span> <span className="font-mono">{result.before.line}</span>
+          </p>
+          <p data-testid="hook-gate-after" data-exit={String(result.after.exit)}>
+            <span className="font-bold">After Resurrection:</span> <span className="font-mono">{result.after.line}</span>
+          </p>
+          {certPending && <p className="text-muted">The Ed25519 check is still running; test again when it finishes.</p>}
+        </div>
+      )}
     </div>
   );
 }

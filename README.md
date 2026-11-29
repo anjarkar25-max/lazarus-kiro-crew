@@ -58,6 +58,34 @@ leaks, keep the nightly audit read-only) are saved with the app settings and eva
 verification (parity, purity, mutants, perf ratio, SARIF count, Ed25519 key id and status, gate) and exports as
 `lazarus-audit-ledger.json`. The ledger is kept in this browser only.
 
+### PreToolUse guardrail hook (V20)
+`hooks/pretooluse-lazarus-gate.mjs` is a fail-closed [PreToolUse hook](https://kiro.dev/docs/crew/capabilities/hooks/) for every tool
+call a crew agent makes. It needs only Node (no npm install) and works on Windows, macOS and Linux. Register it once in Kiro Crew,
+**Agent Capabilities > Hooks > New Hook**:
+
+| Field | Value |
+| --- | --- |
+| Trigger | `PreToolUse` |
+| Matcher | `*` |
+| Command | `node hooks/pretooluse-lazarus-gate.mjs` |
+
+(`app.json` has no hook field, so the hook is registered in the Hooks page, and the command runs from the app folder. Use an
+absolute path to the script if your Gateway starts hooks elsewhere.)
+
+The hook reads the event JSON from stdin, with `KIROCREW_HOOK_EVENT` and `KIROCREW_HOOK_CONTEXT` in the environment.
+- **Exit `0`** allows the call and prints one JSON audit line. Read-only tools pass without a scan.
+- **Exit `2`** denies it and writes `BLOCKED: <reason>` to stderr. A write or export tool is denied when its code payload has an
+  undeclared global leak (`LAZ008`) or an unguarded `for (k in src) dst[k] = ...` loop or direct `__proto__` write (`LAZ009`).
+  A PR-bundle export (`export_bundle`, `resurrected.ts`, `resurrection.patch`, a `.zip`) is denied unless the call carries
+  `lazarus.parity`, `lazarus.purity` and `lazarus.ed25519` proof flags. With `lazarus.policy.blockOnGlobalLeaks: true`, purity
+  must be `true`, not `"n/a"`.
+- **Fail closed:** empty or malformed stdin, a non-object payload, an oversized payload, a missing `gate-policy.mjs` or any
+  exception also exits `2` with `BLOCKED:` on stderr.
+
+The detectors are text heuristics; the Studio's AST audit (`lazarus audit`, `POST /api/audit-sarif`) stays the authority.
+The dashboard's **Test PreToolUse Hook** button (in Crew Guardrail Policies) runs the same `hooks/gate-policy.mjs` on the active
+specimen after a live verification: before resurrection it shows `exit 2 · BLOCKED: <reason>`, after it shows
+`exit 0 · ALLOWED (Parity + Purity + Ed25519 Verified)`. The seventh built-in specimen, `legacyUnsafeMerge`, is the `LAZ009` case.
 ### Local browser preview (dev only)
 ```bash
 npm install            # react and react-dom are root devDependencies used only by the preview

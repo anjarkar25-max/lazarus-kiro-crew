@@ -4,7 +4,8 @@ import type { AddressInfo } from "node:net";
 import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { appendLedger, auditSarif, buildLedgerEntry, compareNaive, evaluatePolicy, handoffOf, ledgerJson, perfParity, readLedger, testTamper, verifyLedger, verifySpecimen, type CrewPolicy, type LedgerEntry } from "../ui/src/lazarus-client.js";
+import { simulateHookGate } from "../ui/src/hook-gate.js";
+import { appendLedger, auditSarif, buildLedgerEntry, compareNaive, evaluatePolicy, handoffOf, ledgerJson, perfParity, readLedger, testTamper, verifyCertificate, verifyLedger, verifySpecimen, type CrewPolicy, type LedgerEntry } from "../ui/src/lazarus-client.js";
 import { SPECIMENS } from "../ui/src/specimens.js";
 
 // The local browser preview (`npm run preview`) is dev-only: these tests pin that it works and that it never leaks into the
@@ -22,6 +23,8 @@ interface PreviewModule {
 }
 const preview = (await import(pathToFileURL(path.join(root, "scripts", "preview.mjs")).href)) as PreviewModule;
 
+/** What Lazarus returns for legacyUnsafeMerge: the key-copy loop with the proto-pollution-guard as its first statement. */
+const MERGED_CODE = "function legacyUnsafeMerge(target, source) {\n  if (Array.isArray(target) || Array.isArray(source)) {\n    return source;\n  }\n  for (const key in source) {\n    if (!Object.prototype.hasOwnProperty.call(source, key) || key === \"__proto__\" || key === \"constructor\" || key === \"prototype\") continue;\n    target[key] = source[key];\n  }\n  return target;\n}\n";
 /** A tiny fake Lazarus Studio: JSON routes plus a chunked SSE resurrection. */
 function fakeStudio(): Promise<{ server: http.Server; origin: string; hits: string[] }> {
   const hits: string[] = [];
@@ -47,7 +50,7 @@ function fakeStudio(): Promise<{ server: http.Server; origin: string; hits: stri
       }
       if (req.url === "/api/verify-certificate") {
         const sent = JSON.parse(body) as { resurrectedCode: string };
-        const valid = sent.resurrectedCode === RESULT.modernCode || sent.resurrectedCode === "let total = 0;";
+        const valid = sent.resurrectedCode === RESULT.modernCode || sent.resurrectedCode === "let total = 0;" || sent.resurrectedCode === MERGED_CODE;
         return json(200, { valid, reason: valid ? "verified" : "Digest mismatch", expectedDigest: "e", actualDigest: valid ? "e" : "f", keyId: "k1" });
       }
       if (req.url === "/api/resurrect") {
@@ -56,7 +59,8 @@ function fakeStudio(): Promise<{ server: http.Server; origin: string; hits: stri
         setTimeout(() => {
           const asked = (JSON.parse(body || "{}") as { name?: string }).name;
           const leaky = { ...RESULT, name: "legacyLeakyMutator", modernCode: "let total = 0;", purityProof: { globalLeaksDetected: ["total"], globalLeaksEliminated: true, prototypeSafe: true, inputMutationParity: true, legacyMutatesInput: true, legacyLeakedGlobals: ["total"], samples: 6, proven: true, details: [] } };
-          res.write(`data: ${JSON.stringify({ kind: "result", result: asked === "legacyLeakyMutator" ? leaky : RESULT })}\n\n`);
+          const merged = { ...RESULT, name: "legacyUnsafeMerge", modernCode: MERGED_CODE, purityProof: { globalLeaksDetected: [], globalLeaksEliminated: true, prototypeSafe: true, inputMutationParity: true, legacyMutatesInput: true, legacyLeakedGlobals: [], samples: 6, proven: true, details: [] } };
+          res.write(`data: ${JSON.stringify({ kind: "result", result: asked === "legacyLeakyMutator" ? leaky : asked === "legacyUnsafeMerge" ? merged : RESULT })}\n\n`);
           res.end();
         }, 120);
         return;
@@ -264,6 +268,35 @@ describe("preview harness: live server (Vite dev server + proxy) against a fake 
     const handoff = handoffOf({ started: true, busy: false, reached: "done", error: "", report: survivor, naive: { state: "skipped", reason: "x" }, perf: { state: "ok", value: perf }, cert: { state: "ok", value: cert?.intact ?? { valid: true, reason: "", expectedDigest: "", actualDigest: "", keyId: "k1" } }, tamper: { state: "idle" }, policy: blocked });
     expect(handoff[2]).toMatchObject({ status: "failed" });
     expect(handoff[2]?.facts).toContain("Policy Gate: BLOCKED (1 of 4 mutants survived)");
+  });
+  it("drives the V20 flow through the preview origin: seventh specimen, Ed25519 check, then Test PreToolUse Hook before (exit 2, LAZ009) and after (exit 0)", async () => {
+    const spec = SPECIMENS[6];
+    expect(SPECIMENS).toHaveLength(7);
+    expect(spec?.id).toBe("legacyUnsafeMerge");
+    const report = await verifySpecimen(app.url, { name: spec?.name ?? "", code: spec?.code ?? "", ...(spec?.schema !== undefined ? { schema: spec.schema } : {}) });
+    expect(report).toMatchObject({ success: true, name: "legacyUnsafeMerge", purity: { proven: true } });
+    expect(report.modernCode).toContain('key === "__proto__"');
+    const verdict = report.certificate === undefined ? undefined : await verifyCertificate(app.url, { signature: report.certificate, resurrectedCode: report.modernCode });
+    expect(verdict?.valid).toBe(true);
+    const policy: CrewPolicy = { requireFullMutantKill: false, blockOnGlobalLeaks: true, readOnlyNightlyAudit: false };
+    const result = simulateHookGate({ legacyCode: spec?.code ?? "", report, cert: { state: "ok", value: verdict ?? { valid: false, reason: "", expectedDigest: "", actualDigest: "", keyId: "" } }, policy });
+    expect(result.before.exit).toBe(2);
+    expect(result.before.line).toMatch(/^exit 2 \u00b7 BLOCKED: LAZ009 prototype-pollution risk at line 6: key-copy loop over "key"/);
+    expect(result.after).toMatchObject({ exit: 0, line: "exit 0 \u00b7 ALLOWED (Parity + Purity + Ed25519 Verified)" });
+    // Tampered resurrected code is not signed: the Studio says invalid, and the control then blocks.
+    const tampered = await verifyCertificate(app.url, { signature: report.certificate ?? { payload: {}, signatureB64: "x", publicKeyPem: "x", keyId: "x" }, resurrectedCode: report.modernCode + " " });
+    expect(tampered.valid).toBe(false);
+    expect(simulateHookGate({ legacyCode: spec?.code ?? "", report, cert: { state: "ok", value: tampered }, policy }).after.line).toBe("exit 2 \u00b7 BLOCKED: unverified: Ed25519 certificate not verified");
+  });
+  it("serves the dashboard with the Test PreToolUse Hook control, and the Vite dev server resolves the shared hook policy module", async () => {
+    const appModule = await get("/src/App.tsx");
+    for (const s of ["Test PreToolUse Hook", "HookGateTester", "Before Resurrection:", "After Resurrection:"]) expect(appModule.text, s).toContain(s);
+    const gate = await get("/src/hook-gate.ts");
+    expect(gate.status).toBe(200);
+    expect(gate.text).toContain("gate-policy.mjs");
+    const policyModule = await get("/@fs/" + path.join(root, "hooks", "gate-policy.mjs").replace(/\\/g, "/"));
+    expect(policyModule.status).toBe(200);
+    expect(policyModule.text).toContain("evaluateGate");
   });
   it("serves the real dashboard with the V18 panels (policies, ledger, purity) and no mock code in the shipped bundle", async () => {
     const appModule = await get("/src/App.tsx");

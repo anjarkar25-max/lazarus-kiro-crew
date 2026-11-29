@@ -50,4 +50,12 @@ export const SPECIMENS: ReadonlyArray<Specimen & { readonly id: string; readonly
     schema: { list: "json", factor: "integer" },
     note: "ES5 purity trap: total = 0 leaks onto the global object (a ReferenceError in strict ES2022) and the loop mutates the array it was given. Lazarus declares the variable with let (global-leak-fix) and proves Object.is parity, zero global leaks, untouched prototypes and identical input state. The Naive AI strict-mode rewrite throws.",
   },
+  {
+    id: "legacyUnsafeMerge",
+    label: "legacyUnsafeMerge",
+    name: "legacyUnsafeMerge",
+    code: "// ES5 deep merge: copies every key of source onto target and recurses into nested objects\nfunction legacyUnsafeMerge(target, source) {\n  if (Array.isArray(target) || Array.isArray(source)) {\n    return source;\n  }\n  for (var key in source) {\n    if (typeof source[key] === \"object\" && source[key] !== null) {\n      if (typeof target[key] !== \"object\" || target[key] === null) {\n        target[key] = {};\n      }\n      legacyUnsafeMerge(target[key], source[key]);\n    } else {\n      target[key] = source[key];\n    }\n  }\n  return target;\n}\n\nmodule.exports = legacyUnsafeMerge;",
+    schema: { target: "json", source: "json" },
+    note: "ES5 prototype-pollution trap (LAZ009): the key-copy loop writes __proto__ and constructor onto its target, so a JSON.parse payload reaches Object.prototype. Lazarus adds the proto-pollution-guard (skip inherited keys and those three names) and proves Object.is parity.",
+  },
 ];

@@ -511,7 +511,7 @@ describe("lazarus-client", () => {
   });
 
   it("builds the Studio's #specimen= lab link for the built-in specimens, capped at 4 KB", () => {
-    expect(SPECIMENS.map((s) => s.id)).toEqual(["stringHash32", "legacy-int-halve", "legacyReadConfigCb", "legacySubclassMeter", "legacyPromiseChain", "legacyLeakyMutator"]);
+    expect(SPECIMENS.map((s) => s.id)).toEqual(["stringHash32", "legacy-int-halve", "legacyReadConfigCb", "legacySubclassMeter", "legacyPromiseChain", "legacyLeakyMutator", "legacyUnsafeMerge"]);
     for (const s of SPECIMENS) {
       const link = studioLabLink(DEFAULT_STUDIO_URL, s);
       expect(link?.startsWith("https://lazarus-yf0a.onrender.com/#specimen=")).toBe(true);
@@ -755,7 +755,7 @@ const AUDIT = {
 };
 describe("V17 specimens: five built-ins in order, with their schemas", () => {
   it("appends legacySubclassMeter and legacyPromiseChain after legacyReadConfigCb", () => {
-    expect(SPECIMENS.map((x) => x.id)).toEqual(["stringHash32", "legacy-int-halve", "legacyReadConfigCb", "legacySubclassMeter", "legacyPromiseChain", "legacyLeakyMutator"]);
+    expect(SPECIMENS.map((x) => x.id)).toEqual(["stringHash32", "legacy-int-halve", "legacyReadConfigCb", "legacySubclassMeter", "legacyPromiseChain", "legacyLeakyMutator", "legacyUnsafeMerge"]);
     const meter = SPECIMENS[3];
     const chain = SPECIMENS[4];
     expect(meter?.schema).toEqual({ factor: "integer", a: "integer", b: "integer" });
@@ -995,7 +995,7 @@ const ALL_ON: CrewPolicy = { requireFullMutantKill: true, blockOnGlobalLeaks: tr
 
 describe("V18 specimens: six built-ins, the sixth is legacyLeakyMutator", () => {
   it("appends legacyLeakyMutator after legacyPromiseChain with its schema, and the source still parses and leaks", () => {
-    expect(SPECIMENS.map((x) => x.id)).toEqual(["stringHash32", "legacy-int-halve", "legacyReadConfigCb", "legacySubclassMeter", "legacyPromiseChain", "legacyLeakyMutator"]);
+    expect(SPECIMENS.map((x) => x.id)).toEqual(["stringHash32", "legacy-int-halve", "legacyReadConfigCb", "legacySubclassMeter", "legacyPromiseChain", "legacyLeakyMutator", "legacyUnsafeMerge"]);
     const s = SPECIMENS[5];
     expect(s?.schema).toEqual({ list: "json", factor: "integer" });
     expect(s?.code).toContain("total = 0;");
@@ -1003,7 +1003,7 @@ describe("V18 specimens: six built-ins, the sixth is legacyLeakyMutator", () => 
     expect(s?.code).toContain("module.exports = legacyLeakyMutator;");
     expect(() => parse(s?.code ?? "", { ecmaVersion: "latest", sourceType: "script" })).not.toThrow();
     for (const x of SPECIMENS) expect(studioLabLink(DEFAULT_STUDIO_URL, x), x.id).toBeDefined();
-    expect(new Set(SPECIMENS.map((x) => x.id)).size).toBe(6);
+    expect(new Set(SPECIMENS.map((x) => x.id)).size).toBe(7);
   });
 });
 describe("lazarus-client V18: the purityProof of /api/resurrect", () => {
@@ -1229,5 +1229,61 @@ describe("V18 dashboard, skills, preview CSS and bundle invariants", () => {
     expect(ast.body.filter((n) => n.type === "ImportDeclaration").map((n) => String(n.source.value)).sort()).toEqual(["@kirocrew/app-sdk", "@kirocrew/app-sdk/ui", "lucide-react", "react", "react/jsx-runtime"]);
     for (const s of ["Crew Guardrail Policies", "Signed Verification Audit Ledger", "Export Ledger (.json)", "lazarus-audit-ledger.json", "Policy Gate: PASS", "Policy Gate: BLOCKED", "legacyLeakyMutator", "purityProof", "blockOnGlobalLeaks"]) expect(code, s).toContain(s);
     for (const s of ["mock-sdk", "mock-ui", "preview", "kc-frame", "/__preview", "react-dom", "PROXIED_API_PATHS"]) expect(code, s).not.toContain(s);
+  });
+});
+describe("V20 specimens: seven built-ins, the seventh is legacyUnsafeMerge", () => {
+  it("appends legacyUnsafeMerge after legacyLeakyMutator with its schema, and the source parses and has the unguarded loop", () => {
+    expect(SPECIMENS.map((x) => x.id)).toEqual(["stringHash32", "legacy-int-halve", "legacyReadConfigCb", "legacySubclassMeter", "legacyPromiseChain", "legacyLeakyMutator", "legacyUnsafeMerge"]);
+    const s = SPECIMENS[6];
+    expect(s?.name).toBe("legacyUnsafeMerge");
+    expect(s?.schema).toEqual({ target: "json", source: "json" });
+    expect(s?.code).toContain("for (var key in source)");
+    expect(s?.code).toContain("target[key] = source[key];");
+    expect(s?.code).toContain("module.exports = legacyUnsafeMerge;");
+    expect(s?.code).not.toContain("__proto__");
+    expect(s?.note).toContain("LAZ009");
+    expect(() => parse(s?.code ?? "", { ecmaVersion: "latest", sourceType: "script" })).not.toThrow();
+    for (const x of SPECIMENS) expect(studioLabLink(DEFAULT_STUDIO_URL, x), x.id).toBeDefined();
+    expect(new Set(SPECIMENS.map((x) => x.id)).size).toBe(7);
+  });
+  it("is the same code as the Lazarus Studio preset (kept in step with the main repository)", () => {
+    const s = SPECIMENS[6];
+    expect(s?.code.split("\n")[0]).toBe("// ES5 deep merge: copies every key of source onto target and recurses into nested objects");
+    expect(s?.code.split("\n")).toHaveLength(19);
+  });
+});
+
+describe("V20 dashboard: Test PreToolUse Hook control, bundle and docs", () => {
+  const src = readText("ui/src/App.tsx");
+  it("puts the Hook Gate Tester inside the Crew Guardrail Policies card and renders both exit lines from simulateHookGate", () => {
+    for (const s of ["Test PreToolUse Hook", "HookGateTester", "simulateHookGate(", "Before Resurrection:", "After Resurrection:", "hook-gate-before", "hook-gate-after", "pretooluse-lazarus-gate.mjs"]) expect(src, s).toContain(s);
+    expect(src.indexOf("<HookGateTester")).toBeGreaterThan(src.indexOf("Crew Guardrail Policies"));
+    expect(src.indexOf("<HookGateTester")).toBeLessThan(src.indexOf("Signed Verification Audit Ledger"));
+    expect(src).not.toContain("dangerouslySetInnerHTML");
+    const gate = readText("ui/src/hook-gate.ts");
+    expect(gate).toContain('from "../../hooks/gate-policy.mjs"');
+    expect(gate).toContain("evaluateGate(");
+    expect(gate).toContain("exit 2 \\u00b7 BLOCKED: ");
+    expect(gate).toContain("exit 0 \\u00b7 ALLOWED (");
+  });
+  it("shares one policy module between the hook and the dashboard, with no mock or preview code in ui/src", () => {
+    const hook = readText("hooks/pretooluse-lazarus-gate.mjs");
+    expect(hook).toContain('import("./gate-policy.mjs")');
+    for (const f of fs.readdirSync(path.join(root, "ui", "src"))) expect(readText(`ui/src/${f}`), f).not.toMatch(/preview|mock-sdk|mock-ui|__preview/i);
+    expect(readText("hooks/gate-policy.mjs")).not.toMatch(/preview|mock-sdk|mock-ui/i);
+  });
+  it("the rebuilt bundle is newer than every ui/src file, keeps the host modules external and has the tester but no preview or mock code", () => {
+    const bundlePath = path.join(root, "ui", "dist", "index.mjs");
+    const built = fs.statSync(bundlePath).mtimeMs;
+    for (const f of fs.readdirSync(path.join(root, "ui", "src"))) expect(fs.statSync(path.join(root, "ui", "src", f)).mtimeMs, f).toBeLessThanOrEqual(built + 2000);
+    const code = fs.readFileSync(bundlePath, "utf8");
+    const ast = parse(code, { ecmaVersion: "latest", sourceType: "module" });
+    expect(ast.body.filter((n) => n.type === "ImportDeclaration").map((n) => String(n.source.value)).sort()).toEqual(["@kirocrew/app-sdk", "@kirocrew/app-sdk/ui", "lucide-react", "react", "react/jsx-runtime"]);
+    for (const s of ["Test PreToolUse Hook", "legacyUnsafeMerge", "evaluateGate", "Crew Guardrail Policies"]) expect(code, s).toContain(s);
+    for (const s of ["mock-sdk", "mock-ui", "preview", "kc-frame", "/__preview", "react-dom", "PROXIED_API_PATHS"]) expect(code, s).not.toContain(s);
+  });
+  it("app.json keeps its manifest keys and permissions", () => {
+    expect(Object.keys(app).sort()).toEqual(["agents", "author", "contributes", "crons", "description", "displayName", "highlights", "license", "minKiroCrewVersion", "name", "permissions", "repo", "setup", "skills", "tags", "ui", "version"]);
+    expect(app["ui"]).toMatchObject({ entry: "dist/index.mjs" });
   });
 });

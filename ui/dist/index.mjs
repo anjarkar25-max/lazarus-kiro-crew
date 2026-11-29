@@ -74,12 +74,12 @@ async function readJson(response, what) {
     );
   }
   if (!response.ok) {
-    const message = isRecord$1(data) && typeof data["error"] === "string" ? data["error"] : "no error message";
+    const message = isRecord$2(data) && typeof data["error"] === "string" ? data["error"] : "no error message";
     throw new StudioError("http", `${what}: HTTP ${response.status}: ${message}`, response.status);
   }
   return data;
 }
-const isRecord$1 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+const isRecord$2 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 async function postJson(base, path, body, ms, what, opts) {
   const fetchImpl = opts.fetch ?? defaultFetch;
   return withDeadline(ms, what, opts.signal, async (signal) => {
@@ -99,8 +99,8 @@ async function checkStudio(rawUrl, opts = {}) {
   const started = Date.now();
   try {
     const data = await withDeadline(ms, "Health check", opts.signal, async (signal) => readJson(await fetchImpl(`${base}/health`, { signal }), "Health check"));
-    const service = isRecord$1(data) && typeof data["service"] === "string" ? data["service"] : "lazarus";
-    if (!isRecord$1(data) || data["status"] !== "ok") return { state: "offline", error: "Health check: unexpected answer from /health" };
+    const service = isRecord$2(data) && typeof data["service"] === "string" ? data["service"] : "lazarus";
+    if (!isRecord$2(data) || data["status"] !== "ok") return { state: "offline", error: "Health check: unexpected answer from /health" };
     return { state: "online", service, ms: Date.now() - started };
   } catch (err) {
     if (!(err instanceof StudioError) || err.kind !== "network") return { state: "offline", error: err instanceof Error ? err.message : String(err) };
@@ -117,14 +117,14 @@ function readRules(v) {
   const applied = [];
   const rolledBack = [];
   for (const e of v) {
-    if (!isRecord$1(e) || typeof e["rule"] !== "string") continue;
+    if (!isRecord$2(e) || typeof e["rule"] !== "string") continue;
     if (e["status"] === "applied" && !applied.includes(e["rule"])) applied.push(e["rule"]);
     else if (e["status"] === "rolled-back" && !rolledBack.includes(e["rule"])) rolledBack.push(e["rule"]);
   }
   return { applied, rolledBack };
 }
 const KINDS = ["integer", "number", "string", "boolean", "json"];
-const isFlatSchema = (v) => isRecord$1(v) && Object.values(v).every((k) => typeof k === "string" && KINDS.includes(k));
+const isFlatSchema = (v) => isRecord$2(v) && Object.values(v).every((k) => typeof k === "string" && KINDS.includes(k));
 async function readResurrectStream(response, signal) {
   if (!response.ok) {
     await readJson(response, "Resurrection");
@@ -143,10 +143,10 @@ async function readResurrectStream(response, signal) {
     } catch {
       throw new StudioError("protocol", `Resurrection: malformed event (${data.slice(0, 80)})`);
     }
-    if (!isRecord$1(parsed)) throw new StudioError("protocol", "Resurrection: malformed event");
+    if (!isRecord$2(parsed)) throw new StudioError("protocol", "Resurrection: malformed event");
     if (parsed["kind"] === "error") throw new StudioError("http", `Resurrection failed on the Studio: ${typeof parsed["message"] === "string" ? parsed["message"] : "unknown error"}`);
     if (parsed["kind"] === "result") {
-      if (!isRecord$1(parsed["result"])) throw new StudioError("protocol", "Resurrection: the result frame has no result");
+      if (!isRecord$2(parsed["result"])) throw new StudioError("protocol", "Resurrection: the result frame has no result");
       return parsed["result"];
     }
     return void 0;
@@ -170,7 +170,7 @@ async function readResurrectStream(response, signal) {
   throw new StudioError("protocol", "Resurrection: the stream ended without a result.");
 }
 function summarizeTypecheck(v) {
-  if (!isRecord$1(v) || typeof v["errorCount"] !== "number") return void 0;
+  if (!isRecord$2(v) || typeof v["errorCount"] !== "number") return void 0;
   return { passed: v["passed"] === true || v["errorCount"] === 0, errorCount: v["errorCount"], filesChecked: typeof v["filesChecked"] === "number" ? v["filesChecked"] : 0 };
 }
 async function verifySpecimen(rawUrl, specimen, opts = {}) {
@@ -180,10 +180,10 @@ async function verifySpecimen(rawUrl, specimen, opts = {}) {
   if (code.length > MAX_SPECIMEN_CHARS) throw new StudioError("invalid-input", `The snippet is ${code.length} characters; the Studio accepts at most ${MAX_SPECIMEN_CHARS}.`);
   opts.onStep?.("scan");
   const scan = await postJson(base, "/api/scan", { legacyCode: code }, TIMEOUTS.scan, "Scan", opts);
-  if (!isRecord$1(scan)) throw new StudioError("protocol", "Scan: unexpected answer");
+  if (!isRecord$2(scan)) throw new StudioError("protocol", "Scan: unexpected answer");
   if (scan["parsed"] !== true) throw new StudioError("invalid-input", `The snippet does not parse: ${typeof scan["parseError"] === "string" ? scan["parseError"] : "syntax error"}`);
   const rawSchema = specimen.schema ?? scan["schema"];
-  const schema = isFlatSchema(rawSchema) ? rawSchema : isRecord$1(rawSchema) && Object.values(rawSchema).every(isFlatSchema) ? rawSchema : void 0;
+  const schema = isFlatSchema(rawSchema) ? rawSchema : isRecord$2(rawSchema) && Object.values(rawSchema).every(isFlatSchema) ? rawSchema : void 0;
   if (schema === void 0 || Object.keys(schema).length === 0) throw new StudioError("invalid-input", "Scan: Lazarus found no function or input to fuzz in this snippet.");
   const name = specimen.name.trim() !== "" ? specimen.name.trim() : typeof scan["functionName"] === "string" ? scan["functionName"] : "specimen";
   opts.onStep?.("resurrect");
@@ -197,13 +197,13 @@ async function verifySpecimen(rawUrl, specimen, opts = {}) {
     });
     return readResurrectStream(response, signal);
   });
-  const fuzz = isRecord$1(result["fuzzReport"]) ? result["fuzzReport"] : {};
-  const counterexample = isRecord$1(fuzz["counterexample"]) && typeof fuzz["counterexample"]["reason"] === "string" ? fuzz["counterexample"]["reason"] : void 0;
+  const fuzz = isRecord$2(result["fuzzReport"]) ? result["fuzzReport"] : {};
+  const counterexample = isRecord$2(fuzz["counterexample"]) && typeof fuzz["counterexample"]["reason"] === "string" ? fuzz["counterexample"]["reason"] : void 0;
   const success = result["success"] === true;
   const modernCode = typeof result["modernCode"] === "string" ? result["modernCode"] : "";
   const typecheck = summarizeTypecheck(result["typecheck"]);
-  const signature = isRecord$1(result["certificate"]) ? readSignature(result["certificate"]["signature"]) : void 0;
-  const asyncCallback = isRecord$1(result["asyncCallback"]);
+  const signature = isRecord$2(result["certificate"]) ? readSignature(result["certificate"]["signature"]) : void 0;
+  const asyncCallback = isRecord$2(result["asyncCallback"]);
   const rules = readRules(result["ruleBlame"]);
   const purity = readPurity(result["purityProof"]);
   let mutation;
@@ -219,7 +219,7 @@ async function verifySpecimen(rawUrl, specimen, opts = {}) {
     opts.onStep?.("audit");
     try {
       const audit = await postJson(base, "/api/mutation-audit", { legacyCode: code, modernCode, schema, seed: 1337 }, TIMEOUTS.audit, "Mutation audit", opts);
-      if (!isRecord$1(audit) || typeof audit["killed"] !== "number" || typeof audit["totalMutants"] !== "number") throw new StudioError("protocol", "Mutation audit: unexpected answer");
+      if (!isRecord$2(audit) || typeof audit["killed"] !== "number" || typeof audit["totalMutants"] !== "number") throw new StudioError("protocol", "Mutation audit: unexpected answer");
       mutation = {
         ran: true,
         killed: audit["killed"],
@@ -253,7 +253,7 @@ async function verifySpecimen(rawUrl, specimen, opts = {}) {
 const str = (v, fallback = "") => typeof v === "string" ? v : fallback;
 function readRewrites(v) {
   if (!Array.isArray(v)) return [];
-  return v.flatMap((r) => isRecord$1(r) && typeof r["rule"] === "string" ? [{ rule: r["rule"], why: str(r["why"]), before: str(r["before"]), after: str(r["after"]) }] : []);
+  return v.flatMap((r) => isRecord$2(r) && typeof r["rule"] === "string" ? [{ rule: r["rule"], why: str(r["why"]), before: str(r["before"]), after: str(r["after"]) }] : []);
 }
 async function compareNaive(rawUrl, specimen, opts = {}) {
   const base = normalizeStudioUrl(rawUrl);
@@ -261,17 +261,17 @@ async function compareNaive(rawUrl, specimen, opts = {}) {
   if (specimen.code.length > MAX_SPECIMEN_CHARS) throw new StudioError("invalid-input", `The snippet is ${specimen.code.length} characters; the Studio accepts at most ${MAX_SPECIMEN_CHARS}.`);
   const body = { legacyCode: specimen.code, seed: 1337, ...specimen.schema !== void 0 ? { schema: specimen.schema } : {} };
   const data = await postJson(base, "/api/compare-naive", body, TIMEOUTS.naive, "Naive AI comparison", opts);
-  if (!isRecord$1(data) || typeof data["passed"] !== "boolean") throw new StudioError("protocol", "Naive AI comparison: unexpected answer");
+  if (!isRecord$2(data) || typeof data["passed"] !== "boolean") throw new StudioError("protocol", "Naive AI comparison: unexpected answer");
   const common = { naiveCode: str(data["naiveCode"]), rewrites: readRewrites(data["rewrites"]), totalRuns: typeof data["totalRuns"] === "number" ? data["totalRuns"] : 0 };
   const cx = data["counterexample"];
-  if (!data["passed"] && isRecord$1(cx)) {
+  if (!data["passed"] && isRecord$2(cx)) {
     return { trap: true, ...common, counterexample: { input: str(cx["input"], "unknown input"), legacyOutput: str(cx["legacyOutput"], "unknown"), naiveOutput: str(cx["naiveOutput"], "unknown"), reason: str(cx["reason"]) } };
   }
   if (!data["passed"]) throw new StudioError("protocol", "Naive AI comparison: the Studio reported a divergence without a counterexample");
   return { trap: false, ...common, note: str(data["note"], "The naive rewrite matched the legacy code over the fuzzed domain.") };
 }
 function readSignature(v) {
-  if (!isRecord$1(v) || !isRecord$1(v["payload"])) return void 0;
+  if (!isRecord$2(v) || !isRecord$2(v["payload"])) return void 0;
   const { signatureB64, publicKeyPem, keyId } = v;
   if (typeof signatureB64 !== "string" || signatureB64 === "" || typeof publicKeyPem !== "string" || publicKeyPem === "" || typeof keyId !== "string") return void 0;
   return { payload: v["payload"], signatureB64, publicKeyPem, keyId };
@@ -288,7 +288,7 @@ async function verifyCertificate(rawUrl, input, opts = {}) {
     ...input.legacyCode !== void 0 ? { legacyCode: input.legacyCode } : {}
   };
   const data = await postJson(base, "/api/verify-certificate", body, TIMEOUTS.certificate, "Certificate verification", opts);
-  if (!isRecord$1(data) || typeof data["valid"] !== "boolean") throw new StudioError("protocol", "Certificate verification: unexpected answer");
+  if (!isRecord$2(data) || typeof data["valid"] !== "boolean") throw new StudioError("protocol", "Certificate verification: unexpected answer");
   return {
     valid: data["valid"],
     reason: str(data["reason"]),
@@ -318,7 +318,7 @@ async function perfParity(rawUrl, input, opts = {}) {
   if (input.legacyCode.length > MAX_SPECIMEN_CHARS || input.modernCode.length > MAX_SPECIMEN_CHARS) throw new StudioError("invalid-input", `The code is longer than the ${MAX_SPECIMEN_CHARS} characters the Studio accepts.`);
   const body = { legacyCode: input.legacyCode, modernCode: input.modernCode, ...input.schema !== void 0 ? { schema: input.schema } : {} };
   const data = await postJson(base, "/api/perf-parity", body, TIMEOUTS.perf, "Performance Parity", opts);
-  if (!isRecord$1(data)) throw new StudioError("protocol", "Performance Parity: unexpected answer");
+  if (!isRecord$2(data)) throw new StudioError("protocol", "Performance Parity: unexpected answer");
   if (data["skipped"] === true) return { skipped: true, reason: str(data["reason"], "The Studio skipped the benchmark.") };
   if (!finite(data["ratio"]) || !finite(data["legacyMedianUs"]) || !finite(data["resurrectedMedianUs"]) || typeof data["verdict"] !== "string" || !PERF_VERDICTS.includes(data["verdict"])) {
     throw new StudioError("protocol", "Performance Parity: the answer has no ratio, medians or verdict");
@@ -343,7 +343,7 @@ const SEVERITIES = ["high", "medium", "info"];
 const LEVEL_SEVERITY = { error: "high", warning: "medium", note: "info" };
 const sev = (v, level) => typeof v === "string" && SEVERITIES.includes(v) ? v : LEVEL_SEVERITY[String(level)] ?? "info";
 function readFinding(v) {
-  if (!isRecord$1(v) || typeof v["ruleId"] !== "string" || !isRecord$1(v["snippet"])) return [];
+  if (!isRecord$2(v) || typeof v["ruleId"] !== "string" || !isRecord$2(v["snippet"])) return [];
   const lines = Array.isArray(v["snippet"]["lines"]) ? v["snippet"]["lines"].filter((l) => typeof l === "string") : [];
   return [{ ruleId: v["ruleId"], ruleName: str(v["ruleName"]), severity: sev(v["severity"], v["level"]), uri: str(v["uri"], "specimen.js"), line: finite(v["line"]) ? v["line"] : 1, message: str(v["message"]), fix: str(v["fix"]), snippet: { startLine: finite(v["snippet"]["startLine"]) ? v["snippet"]["startLine"] : 1, lines } }];
 }
@@ -363,12 +363,12 @@ async function auditSarif(rawUrl, source, opts = {}) {
     if (err instanceof StudioError && err.kind === "http" && err.status === 404 && !/example/i.test(err.message)) throw new StudioError("http", "SARIF audit: this Studio has no POST /api/audit-sarif (it needs Lazarus V16).", 404);
     throw err;
   }
-  if (!isRecord$1(data) || !isRecord$1(data["sarif"]) || !isRecord$1(data["summary"]) || !Array.isArray(data["findings"]) || !isRecord$1(data["source"])) throw new StudioError("protocol", "SARIF audit: unexpected answer");
+  if (!isRecord$2(data) || !isRecord$2(data["sarif"]) || !isRecord$2(data["summary"]) || !Array.isArray(data["findings"]) || !isRecord$2(data["source"])) throw new StudioError("protocol", "SARIF audit: unexpected answer");
   const summary = data["summary"];
-  const totals = isRecord$1(summary["totals"]) ? summary["totals"] : {};
+  const totals = isRecord$2(summary["totals"]) ? summary["totals"] : {};
   const count = (k) => finite(totals[k]) ? totals[k] : 0;
   const findings = data["findings"].flatMap(readFinding);
-  const byRule = Array.isArray(summary["byRule"]) ? summary["byRule"].flatMap((r) => isRecord$1(r) && typeof r["id"] === "string" ? [{ id: r["id"], title: str(r["title"], str(r["name"])), severity: sev(void 0, r["level"]), count: finite(r["count"]) ? r["count"] : 0 }] : []) : [];
+  const byRule = Array.isArray(summary["byRule"]) ? summary["byRule"].flatMap((r) => isRecord$2(r) && typeof r["id"] === "string" ? [{ id: r["id"], title: str(r["title"], str(r["name"])), severity: sev(void 0, r["level"]), count: finite(r["count"]) ? r["count"] : 0 }] : []) : [];
   return {
     source: { kind: data["source"]["kind"] === "example" ? "example" : "code", name: str(data["source"]["name"], "specimen.js") },
     findings,
@@ -471,7 +471,7 @@ function studioLabLink(rawUrl, specimen) {
   return hash.length > MAX_LINK_CHARS ? void 0 : `${base}/${hash}`;
 }
 function readPurity(v) {
-  if (!isRecord$1(v)) return void 0;
+  if (!isRecord$2(v)) return void 0;
   const leaks = v["globalLeaksDetected"];
   if (!Array.isArray(leaks) || !leaks.every((x) => typeof x === "string")) return void 0;
   const flag = (k) => typeof v[k] === "boolean" ? v[k] : void 0;
@@ -503,7 +503,7 @@ function purityLine(p) {
 }
 const DEFAULT_POLICY = { requireFullMutantKill: false, blockOnGlobalLeaks: false, readOnlyNightlyAudit: false };
 function readPolicy(v) {
-  if (!isRecord$1(v)) return DEFAULT_POLICY;
+  if (!isRecord$2(v)) return DEFAULT_POLICY;
   return { requireFullMutantKill: v["requireFullMutantKill"] === true, blockOnGlobalLeaks: v["blockOnGlobalLeaks"] === true, readOnlyNightlyAudit: v["readOnlyNightlyAudit"] === true };
 }
 const NIGHTLY_AUDIT_PROMPT = "Run the nightly Lazarus legacy audit. Read the lazarus-crew app config (targetLegacyDir, lazarusStudioUrl). Scan every .js and .cjs file under targetLegacyDir (skip node_modules): list the files that still use var, x | 0 truncation, constructor + prototype pairs, arguments, loose == or require()/module.exports, and map the relative require('./...') graph. Flag files that require packages or Node built-ins, because they cannot run in the Lazarus sandbox. Do not modify any file and do not run legacy code on this machine. Post a short report: counts per pattern, the riskiest files first, and the next files to hand to lazarus-necromancer.";
@@ -593,14 +593,329 @@ function ledgerJson(entries, now = /* @__PURE__ */ new Date()) {
 }
 const SIGNATURE_STATUSES = ["VERIFIED", "TAMPER DETECTED", "UNSIGNED", "unavailable"];
 function readLedger(raw) {
-  const list = isRecord$1(raw) && Array.isArray(raw["entries"]) ? raw["entries"] : Array.isArray(raw) ? raw : [];
+  const list = isRecord$2(raw) && Array.isArray(raw["entries"]) ? raw["entries"] : Array.isArray(raw) ? raw : [];
   const out = [];
   for (const e of list) {
-    if (!isRecord$1(e)) continue;
+    if (!isRecord$2(e)) continue;
     const ok = finite(e["seq"]) && typeof e["timestamp"] === "string" && typeof e["specimenId"] === "string" && (e["parity"] === "PROVEN" || e["parity"] === "NOT PROVEN") && typeof e["purity"] === "string" && (e["mutantKill"] === null || typeof e["mutantKill"] === "string") && (e["perfRatio"] === null || finite(e["perfRatio"])) && (e["sarifFindings"] === null || finite(e["sarifFindings"])) && (e["keyId"] === null || typeof e["keyId"] === "string") && typeof e["signature"] === "string" && SIGNATURE_STATUSES.includes(e["signature"]) && (e["policyGate"] === "PASS" || e["policyGate"] === "BLOCKED") && typeof e["policyDetail"] === "string" && typeof e["prevHash"] === "string" && typeof e["hash"] === "string";
     if (ok) out.push(e);
   }
   return out.slice(-500);
+}
+const MAX_SCAN_CHARS = 2e6;
+const MAX_DEPTH = 6;
+const CODE_KEYS = ["content", "file_text", "fileText", "new_str", "newStr", "text", "code", "source", "patch", "diff", "body", "legacyCode", "modernCode"];
+const PATH_KEYS = ["path", "file_path", "filePath", "filename", "target", "destination", "output"];
+const TOOL_KEYS = ["tool_name", "toolName", "tool", "name"];
+const INPUT_KEYS = ["tool_input", "toolInput", "input", "arguments", "args", "parameters"];
+const WRITE_TOOL = /write|edit|create|replace|append|patch|insert|save|export|bundle|commit|push/i;
+const EXPORT_TOOL$1 = /export|bundle|zip/i;
+const EXPORT_PATH$1 = /(^|[\\/])(resurrected\.(ts|mjs)|resurrection\.patch)$|\.zip$/i;
+const NOT_LEAKS = /* @__PURE__ */ new Set(["module", "exports", "require", "globalThis", "window", "self", "global", "this", "arguments", "undefined", "NaN", "Infinity"]);
+const CONTROL_HEADS = /* @__PURE__ */ new Set(["if", "for", "while", "switch", "with", "return", "typeof", "catch"]);
+const ID = "[A-Za-z_$][\\w$]*";
+const isRecord$1 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+function blank(code, keepStrings) {
+  let out = "";
+  let i = 0;
+  const n = code.length;
+  const pad = (ch) => ch === "\n" || ch === "\r" ? ch : " ";
+  while (i < n) {
+    const c = code[i];
+    const d = code[i + 1];
+    if (c === "/" && d === "/") {
+      while (i < n && code[i] !== "\n") out += pad(code[i++]);
+    } else if (c === "/" && d === "*") {
+      out += "  ";
+      i += 2;
+      while (i < n && !(code[i] === "*" && code[i + 1] === "/")) out += pad(code[i++]);
+      if (i < n) {
+        out += "  ";
+        i += 2;
+      }
+    } else if (c === '"' || c === "'" || c === "`") {
+      out += c;
+      i++;
+      while (i < n && code[i] !== c) {
+        if (code[i] === "\\" && i + 1 < n) {
+          out += keepStrings ? code[i] + code[i + 1] : "  ";
+          i += 2;
+        } else if (c !== "`" && code[i] === "\n") {
+          break;
+        } else {
+          out += keepStrings ? code[i] : pad(code[i]);
+          i++;
+        }
+      }
+      if (i < n && code[i] === c) {
+        out += c;
+        i++;
+      }
+    } else {
+      out += c;
+      i++;
+    }
+  }
+  return out;
+}
+const lineAt = (text, index) => {
+  let line = 1;
+  for (let i = 0; i < index && i < text.length; i++) if (text[i] === "\n") line++;
+  return line;
+};
+function splitTop(text) {
+  const parts = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === "(" || c === "[" || c === "{") depth++;
+    else if (c === ")" || c === "]" || c === "}") depth--;
+    else if (c === "," && depth === 0) {
+      parts.push(text.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(text.slice(start));
+  return parts;
+}
+function addIdents(text, into) {
+  for (const m of text.matchAll(new RegExp(ID, "g"))) into.add(m[0]);
+}
+function addParams(list, into) {
+  for (const piece of splitTop(list)) {
+    const eq = piece.search(/=(?![=>])/);
+    addIdents(eq < 0 ? piece : piece.slice(0, eq), into);
+  }
+}
+function matching(text, open) {
+  const pairs = { "(": ")", "[": "]", "{": "}" };
+  const close = pairs[text[open]];
+  let depth = 0;
+  for (let i = open; i < text.length; i++) {
+    if (text[i] === text[open]) depth++;
+    else if (text[i] === close && --depth === 0) return i;
+  }
+  return -1;
+}
+const CONTINUES = ",=+-*/%&|^<>?:(";
+function declaredNames(s) {
+  const declared = /* @__PURE__ */ new Set();
+  for (const m of s.matchAll(new RegExp(`\\bfunction\\s*\\*?\\s*(${ID})?\\s*\\(([^)]*)\\)`, "g"))) {
+    if (m[1] !== void 0) declared.add(m[1]);
+    addParams(m[2] ?? "", declared);
+  }
+  for (const m of s.matchAll(/\(([^()]*)\)\s*=>/g)) addParams(m[1] ?? "", declared);
+  for (const m of s.matchAll(new RegExp(`(${ID})\\s*=>`, "g"))) declared.add(m[1]);
+  for (const m of s.matchAll(new RegExp(`(${ID})\\s*\\(([^()]*)\\)\\s*\\{`, "g"))) {
+    if (!CONTROL_HEADS.has(m[1])) addParams(m[2] ?? "", declared);
+  }
+  for (const m of s.matchAll(new RegExp(`\\bcatch\\s*\\(\\s*(${ID})`, "g"))) declared.add(m[1]);
+  for (const m of s.matchAll(new RegExp(`\\bclass\\s+(${ID})`, "g"))) declared.add(m[1]);
+  for (const m of s.matchAll(/\b(?:var|let|const)\b/g)) readDeclarators(s, m.index + m[0].length, declared);
+  return declared;
+}
+function readDeclarators(s, from, declared) {
+  let i = from;
+  const n = s.length;
+  for (; ; ) {
+    while (i < n && /\s/.test(s[i])) i++;
+    if (s[i] === "{" || s[i] === "[") {
+      const end = matching(s, i);
+      if (end < 0) return;
+      addIdents(s.slice(i, end + 1), declared);
+      i = end + 1;
+    } else {
+      const m = new RegExp(`^${ID}`).exec(s.slice(i, i + 200));
+      if (m === null) return;
+      declared.add(m[0]);
+      i += m[0].length;
+    }
+    while (i < n && /\s/.test(s[i])) i++;
+    if (/^(in|of)\b/.test(s.slice(i, i + 3))) return;
+    if (s[i] !== "=" || s[i + 1] === "=") {
+      if (s[i] === ",") {
+        i++;
+        continue;
+      }
+      return;
+    }
+    i++;
+    let depth = 0;
+    let last = "=";
+    for (; i < n; i++) {
+      const c = s[i];
+      if (c === "(" || c === "[" || c === "{") depth++;
+      else if (c === ")" || c === "]" || c === "}") {
+        if (depth === 0) return;
+        depth--;
+      } else if (depth === 0 && c === ",") break;
+      else if (depth === 0 && c === ";") return;
+      else if (depth === 0 && c === "\n" && !CONTINUES.includes(last)) {
+        let j = i + 1;
+        while (j < n && /\s/.test(s[j])) j++;
+        if (!CONTINUES.includes(s[j] ?? ";") || s[j] === "(") return;
+      }
+      if (!/\s/.test(c)) last = c;
+    }
+    if (s[i] !== ",") return;
+    i++;
+  }
+}
+function findGlobalLeaks(code) {
+  const s = blank(code, false);
+  const declared = declaredNames(s);
+  const found = /* @__PURE__ */ new Map();
+  const assign = new RegExp(`(^|[;{}\\n)]|\\belse\\b|\\bdo\\b)[ \\t\\r\\n]*(${ID})[ \\t]*(?:\\*\\*=|<<=|>>>=|>>=|[+\\-*/%&|^]=|=(?![=>]))`, "g");
+  for (const m of s.matchAll(assign)) {
+    const name = m[2];
+    if (name === void 0 || declared.has(name) || NOT_LEAKS.has(name) || found.has(name)) continue;
+    const at = m.index + m[0].indexOf(name, m[1].length);
+    found.set(name, lineAt(s, at));
+  }
+  return [...found].map(([name, line]) => ({ name, line }));
+}
+function loopBodies(s) {
+  const bodies = [];
+  const push = (key, from) => {
+    let i = from;
+    while (i < s.length && /\s/.test(s[i])) i++;
+    let end;
+    if (s[i] === "{") {
+      end = matching(s, i);
+      if (end < 0) end = s.length - 1;
+    } else {
+      end = s.indexOf(";", i);
+      if (end < 0) end = s.length - 1;
+    }
+    bodies.push({ key, start: from, end: end + 1, at: i });
+  };
+  for (const m of s.matchAll(new RegExp(`\\bfor\\s*\\(\\s*(?:var|let|const)?\\s*(${ID})\\s+in\\s+[^)]*\\)`, "g"))) push(m[1], m.index + m[0].length);
+  for (const m of s.matchAll(new RegExp(`\\bfor\\s*\\(\\s*(?:var|let|const)\\s+(${ID})\\s+of\\s+Object\\s*\\.\\s*keys\\s*\\([^)]*\\)\\s*\\)`, "g"))) push(m[1], m.index + m[0].length);
+  const each = new RegExp(`Object\\s*\\.\\s*keys\\s*\\([^)]*\\)\\s*\\.\\s*forEach\\s*\\(\\s*(?:function\\s*\\(\\s*(${ID})[^)]*\\)|\\(?\\s*(${ID})[^)=]*\\)?\\s*=>)`, "g");
+  for (const m of s.matchAll(each)) push(m[1] ?? m[2], m.index + m[0].length);
+  return bodies;
+}
+function findProtoPollution(code) {
+  const s = blank(code, false);
+  const k = blank(code, true);
+  const out = [];
+  for (const b of loopBodies(s)) {
+    const body = s.slice(b.start, b.end);
+    const writes = new RegExp(`[\\w$\\])]\\s*\\[\\s*${b.key.replace(/\$/g, "\\$")}\\s*\\](?:\\s*\\[[^\\]]*\\])*\\s*(?:=(?![=>])|[+\\-*/%&|^]=)`);
+    if (!writes.test(body)) continue;
+    if (/__proto__/.test(k.slice(b.start, b.end))) continue;
+    out.push({ line: lineAt(s, b.at), message: `key-copy loop over "${b.key}" writes target[${b.key}] without skipping __proto__ / constructor / prototype` });
+  }
+  const direct = [
+    [/\.\s*__proto__\s*(?:\.\s*[\w$]+\s*)?=(?![=>])/g, s, "a direct write through __proto__"],
+    [/\[\s*["']__proto__["']\s*\]\s*(?:\[[^\]]*\]\s*)*=(?![=>])/g, k, 'a direct write through ["__proto__"]'],
+    [/\bconstructor\s*\.\s*prototype\s*\.\s*[\w$]+\s*=(?![=>])/g, s, "a write onto constructor.prototype"],
+    [/\bObject\s*\.\s*prototype\s*\.\s*[\w$]+\s*=(?![=>])/g, s, "a write onto Object.prototype"]
+  ];
+  for (const [re, text, message] of direct) for (const m of text.matchAll(re)) out.push({ line: lineAt(text, m.index), message });
+  return out.sort((a, b) => a.line - b.line);
+}
+function firstString(obj, keys) {
+  for (const key of keys) if (typeof obj[key] === "string" && obj[key] !== "") return obj[key];
+  return void 0;
+}
+function collectCode(value, depth, into, budget) {
+  if (depth > MAX_DEPTH || budget.left <= 0) return;
+  if (Array.isArray(value)) {
+    for (const v of value) collectCode(v, depth + 1, into, budget);
+  } else if (isRecord$1(value)) {
+    for (const [key, v] of Object.entries(value)) {
+      if (typeof v === "string" && CODE_KEYS.includes(key)) {
+        budget.left -= v.length;
+        if (budget.left >= 0) into.push(v);
+        else into.truncated = true;
+      } else if (typeof v === "object" && v !== null) {
+        collectCode(v, depth + 1, into, budget);
+      }
+    }
+  }
+}
+const verifiedFlag = (v) => v === true || typeof v === "string" && /^verified$/i.test(v);
+function evaluateGate(event, opts = {}) {
+  const base = { allow: false, exitCode: 2, reasons: [], findings: [], tool: "", scanned: false, exportsBundle: false };
+  const block = (reasons2, extra = {}) => ({ ...base, ...extra, reasons: reasons2 });
+  if (typeof opts.event === "string" && opts.event !== "" && !/^pretooluse$/i.test(opts.event)) {
+    return { ...base, allow: true, exitCode: 0, tool: "", skipped: `event ${opts.event} is not PreToolUse` };
+  }
+  if (!isRecord$1(event)) return block(["malformed event: expected a JSON object"]);
+  let tool = firstString(event, TOOL_KEYS);
+  if (tool === void 0 && typeof opts.context === "string" && /^[\w.:-]{1,80}$/.test(opts.context)) tool = opts.context;
+  if (tool === void 0) return block(["malformed event: no tool name (tool_name)"]);
+  const rawInput = INPUT_KEYS.map((k) => event[k]).find((v) => isRecord$1(v));
+  const input = rawInput ?? {};
+  const target = firstString(input, PATH_KEYS) ?? "";
+  const writes = WRITE_TOOL.test(tool);
+  const exportsBundle = writes && (EXPORT_TOOL$1.test(tool) || EXPORT_PATH$1.test(target));
+  if (!writes) return { ...base, allow: true, exitCode: 0, tool };
+  const snippets = [];
+  snippets.truncated = false;
+  collectCode(input, 0, snippets, { left: MAX_SCAN_CHARS });
+  const reasons = [];
+  const findings = [];
+  if (snippets.truncated) reasons.push(`code payload larger than ${MAX_SCAN_CHARS} characters could not be scanned`);
+  for (const code of snippets) {
+    const leaks = findGlobalLeaks(code);
+    if (leaks.length > 0) {
+      findings.push(...leaks.map((l) => ({ rule: "LAZ008", line: l.line, message: `undeclared global leak (${l.name})` })));
+      reasons.push(`LAZ008 undeclared global leak (${leaks.map((l) => l.name).join(", ")}) at line ${leaks[0]?.line}`);
+    }
+    const pollution = findProtoPollution(code);
+    if (pollution.length > 0) {
+      findings.push(...pollution.map((p) => ({ rule: "LAZ009", line: p.line, message: p.message })));
+      reasons.push(`LAZ009 prototype-pollution risk at line ${pollution[0]?.line}: ${pollution[0]?.message}`);
+    }
+  }
+  if (exportsBundle) {
+    const lz = isRecord$1(input["lazarus"]) ? input["lazarus"] : isRecord$1(event["lazarus"]) ? event["lazarus"] : void 0;
+    if (lz === void 0) {
+      reasons.push("PR bundle export without Lazarus verification flags (lazarus.parity, lazarus.purity, lazarus.ed25519)");
+    } else {
+      const strict = isRecord$1(lz["policy"]) && lz["policy"]["blockOnGlobalLeaks"] === true;
+      if (lz["parity"] !== true) reasons.push("unverified: exact Object.is parity not proven");
+      if (lz["purity"] === true) ;
+      else if (lz["purity"] === "n/a" && !strict) ;
+      else if (lz["purity"] === "n/a") {
+        reasons.push("unverified: blockOnGlobalLeaks needs a proven purity flag, not n/a");
+      } else {
+        reasons.push("unverified: purity not proven");
+      }
+      if (!verifiedFlag(lz["ed25519"])) reasons.push("unverified: Ed25519 certificate not verified");
+    }
+  }
+  const allow = reasons.length === 0;
+  return { allow, exitCode: allow ? 0 : 2, reasons, findings, tool, scanned: true, exportsBundle };
+}
+const EXPORT_TOOL = "export_bundle";
+const EXPORT_PATH = "resurrected.ts";
+function verificationFlags(report, cert, policy) {
+  const purity = report.purity !== void 0 ? report.purity.proven : purityApplies(report) ? false : "n/a";
+  return {
+    parity: report.success,
+    purity,
+    ed25519: cert.state === "ok" && cert.value.valid,
+    policy: { blockOnGlobalLeaks: policy.blockOnGlobalLeaks }
+  };
+}
+function side(verdict, flags) {
+  if (!verdict.allow) return { exit: 2, line: `exit 2 · BLOCKED: ${verdict.reasons.join("; ")}`, reasons: verdict.reasons, verdict };
+  const purity = flags?.["purity"] === "n/a" ? "Parity + Ed25519 Verified, Purity n/a" : "Parity + Purity + Ed25519 Verified";
+  return { exit: 0, line: `exit 0 · ALLOWED (${purity})`, reasons: [], verdict };
+}
+function simulateHookGate(input) {
+  const event = (code, lazarus) => ({
+    tool_name: EXPORT_TOOL,
+    tool_input: { path: EXPORT_PATH, content: code, ...lazarus !== void 0 ? { lazarus } : {} }
+  });
+  const flags = verificationFlags(input.report, input.cert, input.policy);
+  const before = evaluateGate(event(input.legacyCode), { event: "PreToolUse" });
+  const after = evaluateGate(event(input.report.modernCode, flags), { event: "PreToolUse" });
+  return { before: side(before, void 0), after: side(after, flags) };
 }
 const SPECIMENS = [
   {
@@ -648,6 +963,14 @@ const SPECIMENS = [
     code: "// ES5 reducer: leaks its accumulator onto the global object and mutates the array it was given\nfunction legacyLeakyMutator(list, factor) {\n  total = 0;\n  if (!Array.isArray(list)) return total;\n  for (var i = 0; i < list.length; i++) {\n    list[i] = list[i] * factor;\n    total = total + list[i];\n  }\n  return total;\n}\n\nmodule.exports = legacyLeakyMutator;",
     schema: { list: "json", factor: "integer" },
     note: "ES5 purity trap: total = 0 leaks onto the global object (a ReferenceError in strict ES2022) and the loop mutates the array it was given. Lazarus declares the variable with let (global-leak-fix) and proves Object.is parity, zero global leaks, untouched prototypes and identical input state. The Naive AI strict-mode rewrite throws."
+  },
+  {
+    id: "legacyUnsafeMerge",
+    label: "legacyUnsafeMerge",
+    name: "legacyUnsafeMerge",
+    code: '// ES5 deep merge: copies every key of source onto target and recurses into nested objects\nfunction legacyUnsafeMerge(target, source) {\n  if (Array.isArray(target) || Array.isArray(source)) {\n    return source;\n  }\n  for (var key in source) {\n    if (typeof source[key] === "object" && source[key] !== null) {\n      if (typeof target[key] !== "object" || target[key] === null) {\n        target[key] = {};\n      }\n      legacyUnsafeMerge(target[key], source[key]);\n    } else {\n      target[key] = source[key];\n    }\n  }\n  return target;\n}\n\nmodule.exports = legacyUnsafeMerge;',
+    schema: { target: "json", source: "json" },
+    note: "ES5 prototype-pollution trap (LAZ009): the key-copy loop writes __proto__ and constructor onto its target, so a JSON.parse payload reaches Object.prototype. Lazarus adds the proto-pollution-guard (skip inherited keys and those three names) and proves Object.is parity."
   }
 ];
 const APP = "lazarus-crew";
@@ -732,6 +1055,7 @@ function LazarusCrewPage() {
   const [sarif, setSarif] = useState(IDLE);
   const [gate, setGate] = useState(null);
   const [policyNote, setPolicyNote] = useState("");
+  const [hookTested, setHookTested] = useState(false);
   const [ledger, setLedger] = useState(loadLedger);
   const [ledgerNote, setLedgerNote] = useState("");
   const [ledgerIntact, setLedgerIntact] = useState(true);
@@ -841,6 +1165,7 @@ function LazarusCrewPage() {
     setStarted(false);
     setReached(null);
     setGate(null);
+    setHookTested(false);
   }
   async function runExtras(r, url) {
     extrasRef.current?.abort();
@@ -1093,7 +1418,16 @@ ${code}
           /* @__PURE__ */ jsx(ShieldCheck, { size: 16, className: "inline mr-2" }),
           "Crew Guardrail Policies"
         ] }),
-        /* @__PURE__ */ jsx(PolicyPanel, { policy: config.policy, onChange: (key, on) => void savePolicy(key, on), note: policyNote })
+        /* @__PURE__ */ jsx(PolicyPanel, { policy: config.policy, onChange: (key, on) => void savePolicy(key, on), note: policyNote }),
+        /* @__PURE__ */ jsx(
+          HookGateTester,
+          {
+            hasReport: report !== null,
+            certPending: cert.state === "idle" || cert.state === "running",
+            result: hookTested && report !== null ? simulateHookGate({ legacyCode: code, report, cert, policy: config.policy }) : null,
+            onTest: () => setHookTested(true)
+          }
+        )
       ] }),
       /* @__PURE__ */ jsxs(Card, { className: "mb-6", children: [
         /* @__PURE__ */ jsx(CardTitle, { children: "Signed Verification Audit Ledger" }),
@@ -1452,6 +1786,28 @@ function PolicyPanel({ policy, onChange, note }) {
       ] })
     ] }, p.key)),
     note !== "" && /* @__PURE__ */ jsx("p", { className: "text-xs text-muted", children: note })
+  ] });
+}
+function HookGateTester({ hasReport, certPending, result, onTest }) {
+  return /* @__PURE__ */ jsxs("div", { className: "mt-3 text-xs space-y-1", "data-testid": "hook-gate", children: [
+    /* @__PURE__ */ jsxs("div", { className: "flex flex-wrap gap-2 items-center", children: [
+      /* @__PURE__ */ jsx(Btn, { onClick: onTest, disabled: !hasReport, title: "Runs the same policy as hooks/pretooluse-lazarus-gate.mjs on this specimen", children: "Test PreToolUse Hook" }),
+      /* @__PURE__ */ jsx("span", { className: "text-muted", children: "Matcher * · node hooks/pretooluse-lazarus-gate.mjs · fails closed" })
+    ] }),
+    !hasReport && /* @__PURE__ */ jsx("p", { className: "text-muted", children: "Verify the specimen live first: the test needs the resurrected code and its proofs." }),
+    result !== null && /* @__PURE__ */ jsxs("div", { className: "space-y-1", "data-testid": "hook-gate-result", children: [
+      /* @__PURE__ */ jsxs("p", { "data-testid": "hook-gate-before", "data-exit": String(result.before.exit), children: [
+        /* @__PURE__ */ jsx("span", { className: "font-bold", children: "Before Resurrection:" }),
+        " ",
+        /* @__PURE__ */ jsx("span", { className: "font-mono", children: result.before.line })
+      ] }),
+      /* @__PURE__ */ jsxs("p", { "data-testid": "hook-gate-after", "data-exit": String(result.after.exit), children: [
+        /* @__PURE__ */ jsx("span", { className: "font-bold", children: "After Resurrection:" }),
+        " ",
+        /* @__PURE__ */ jsx("span", { className: "font-mono", children: result.after.line })
+      ] }),
+      certPending && /* @__PURE__ */ jsx("p", { className: "text-muted", children: "The Ed25519 check is still running; test again when it finishes." })
+    ] })
   ] });
 }
 function PolicyBadge({ gate }) {

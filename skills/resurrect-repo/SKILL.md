@@ -88,6 +88,12 @@ parity alone is not enough.
 file with no script or link that shows the five-pillar scorecard, the side-by-side diff, the rollback trace, the mutant autopsy and the
 `tsc --strict` result. Hand it to reviewers who have no Studio. **PR Preview** in the Studio shows the pull request before it is opened.
 
-## Report
+## Guardrail hook (Lazarus Crew V20)
+The app ships `hooks/pretooluse-lazarus-gate.mjs`, a fail-closed `PreToolUse` hook. Register it in Kiro Crew under Agent Capabilities,
+Hooks: trigger `PreToolUse`, matcher `*`, command `node hooks/pretooluse-lazarus-gate.mjs`. It exits `2` with `BLOCKED: <reason>` on
+stderr when a write or export tool call carries an undeclared global leak (`LAZ008`), an unguarded key-copy loop or `__proto__` write
+(`LAZ009`), or a PR-bundle export without the `lazarus.parity`, `lazarus.purity` and `lazarus.ed25519` proof flags, and when its
+input is malformed. When a tool call is blocked, do not retry it unchanged: resurrect the code with Lazarus first (the leak becomes
+`let total = 0;`, the merge loop gets `proto-pollution-guard`), then export with the real proof flags. Never invent a flag.## Report
 For each module, give the fuzz runs and attempts, the rules kept and rolled back, the `tsc --strict` result and the
 files written. List what was not resurrected and why.

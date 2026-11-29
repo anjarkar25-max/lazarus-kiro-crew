@@ -1,0 +1,345 @@
+// Lazarus Crew gate policy: the one deterministic evaluator behind the PreToolUse guardrail hook
+// (hooks/pretooluse-lazarus-gate.mjs) and the dashboard's "Test PreToolUse Hook" control.
+//
+// Pure ESM, no npm dependency and no `node:` import, so Node runs it as is and the Vite build can bundle it into the dashboard.
+// The detectors are text heuristics, not a parser: they blank comments and string contents, then look for the two legacy risks
+// Lazarus reports as SARIF rules. The Lazarus Studio's AST audit stays the authority; this gate is the cheap last line before a write.
+//
+//   LAZ008  an assignment to an undeclared name (leaks onto the global object in sloppy ES5, throws in strict ES2022)
+//   LAZ009  an unguarded key-copy loop (for (k in src) dst[k] = ...) or a direct __proto__ / constructor.prototype write
+
+export const GATE_ID = "lazarus-pretooluse/1";
+export const MAX_SCAN_CHARS = 2_000_000;
+const MAX_DEPTH = 6;
+
+/** Keys of a tool input whose string values are scanned as code. */
+export const CODE_KEYS = ["content", "file_text", "fileText", "new_str", "newStr", "text", "code", "source", "patch", "diff", "body", "legacyCode", "modernCode"];
+const PATH_KEYS = ["path", "file_path", "filePath", "filename", "target", "destination", "output"];
+const TOOL_KEYS = ["tool_name", "toolName", "tool", "name"];
+const INPUT_KEYS = ["tool_input", "toolInput", "input", "arguments", "args", "parameters"];
+
+const WRITE_TOOL = /write|edit|create|replace|append|patch|insert|save|export|bundle|commit|push/i;
+const EXPORT_TOOL = /export|bundle|zip/i;
+const EXPORT_PATH = /(^|[\\/])(resurrected\.(ts|mjs)|resurrection\.patch)$|\.zip$/i;
+
+const NOT_LEAKS = new Set(["module", "exports", "require", "globalThis", "window", "self", "global", "this", "arguments", "undefined", "NaN", "Infinity"]);
+const CONTROL_HEADS = new Set(["if", "for", "while", "switch", "with", "return", "typeof", "catch"]);
+
+const ID = "[A-Za-z_$][\\w$]*";
+const isRecord = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+
+// ---------------------------------------------------------------------------
+// Source preparation: blank comments (and optionally string contents) without moving any offset
+// ---------------------------------------------------------------------------
+/** A copy of `code` with comments replaced by spaces, and string and template contents too when `keepStrings` is false. Offsets and newlines are kept. */
+export function blank(code, keepStrings) {
+  let out = "";
+  let i = 0;
+  const n = code.length;
+  const pad = (ch) => (ch === "\n" || ch === "\r" ? ch : " ");
+  while (i < n) {
+    const c = code[i];
+    const d = code[i + 1];
+    if (c === "/" && d === "/") {
+      while (i < n && code[i] !== "\n") out += pad(code[i++]);
+    } else if (c === "/" && d === "*") {
+      out += "  ";
+      i += 2;
+      while (i < n && !(code[i] === "*" && code[i + 1] === "/")) out += pad(code[i++]);
+      if (i < n) {
+        out += "  ";
+        i += 2;
+      }
+    } else if (c === '"' || c === "'" || c === "`") {
+      out += c;
+      i++;
+      while (i < n && code[i] !== c) {
+        if (code[i] === "\\" && i + 1 < n) {
+          out += keepStrings ? code[i] + code[i + 1] : "  ";
+          i += 2;
+        } else if (c !== "`" && code[i] === "\n") {
+          break;
+        } else {
+          out += keepStrings ? code[i] : pad(code[i]);
+          i++;
+        }
+      }
+      if (i < n && code[i] === c) {
+        out += c;
+        i++;
+      }
+    } else {
+      out += c;
+      i++;
+    }
+  }
+  return out;
+}
+
+const lineAt = (text, index) => {
+  let line = 1;
+  for (let i = 0; i < index && i < text.length; i++) if (text[i] === "\n") line++;
+  return line;
+};
+
+function splitTop(text) {
+  const parts = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === "(" || c === "[" || c === "{") depth++;
+    else if (c === ")" || c === "]" || c === "}") depth--;
+    else if (c === "," && depth === 0) {
+      parts.push(text.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(text.slice(start));
+  return parts;
+}
+
+function addIdents(text, into) {
+  for (const m of text.matchAll(new RegExp(ID, "g"))) into.add(m[0]);
+}
+
+function addParams(list, into) {
+  for (const piece of splitTop(list)) {
+    const eq = piece.search(/=(?![=>])/);
+    addIdents(eq < 0 ? piece : piece.slice(0, eq), into);
+  }
+}
+
+/** Index of the bracket that closes the one at `open`, or -1. */
+function matching(text, open) {
+  const pairs = { "(": ")", "[": "]", "{": "}" };
+  const close = pairs[text[open]];
+  let depth = 0;
+  for (let i = open; i < text.length; i++) {
+    if (text[i] === text[open]) depth++;
+    else if (text[i] === close && --depth === 0) return i;
+  }
+  return -1;
+}
+
+// ---------------------------------------------------------------------------
+// LAZ008: undeclared global leaks
+// ---------------------------------------------------------------------------
+const CONTINUES = ",=+-*/%&|^<>?:(";
+
+function declaredNames(s) {
+  const declared = new Set();
+  for (const m of s.matchAll(new RegExp(`\\bfunction\\s*\\*?\\s*(${ID})?\\s*\\(([^)]*)\\)`, "g"))) {
+    if (m[1] !== undefined) declared.add(m[1]);
+    addParams(m[2] ?? "", declared);
+  }
+  for (const m of s.matchAll(/\(([^()]*)\)\s*=>/g)) addParams(m[1] ?? "", declared);
+  for (const m of s.matchAll(new RegExp(`(${ID})\\s*=>`, "g"))) declared.add(m[1]);
+  for (const m of s.matchAll(new RegExp(`(${ID})\\s*\\(([^()]*)\\)\\s*\\{`, "g"))) {
+    if (!CONTROL_HEADS.has(m[1])) addParams(m[2] ?? "", declared);
+  }
+  for (const m of s.matchAll(new RegExp(`\\bcatch\\s*\\(\\s*(${ID})`, "g"))) declared.add(m[1]);
+  for (const m of s.matchAll(new RegExp(`\\bclass\\s+(${ID})`, "g"))) declared.add(m[1]);
+  for (const m of s.matchAll(/\b(?:var|let|const)\b/g)) readDeclarators(s, m.index + m[0].length, declared);
+  return declared;
+}
+
+/** Reads `a = 1, b, {c, d} = e` after a var / let / const keyword. */
+function readDeclarators(s, from, declared) {
+  let i = from;
+  const n = s.length;
+  for (;;) {
+    while (i < n && /\s/.test(s[i])) i++;
+    if (s[i] === "{" || s[i] === "[") {
+      const end = matching(s, i);
+      if (end < 0) return;
+      addIdents(s.slice(i, end + 1), declared);
+      i = end + 1;
+    } else {
+      const m = new RegExp(`^${ID}`).exec(s.slice(i, i + 200));
+      if (m === null) return;
+      declared.add(m[0]);
+      i += m[0].length;
+    }
+    while (i < n && /\s/.test(s[i])) i++;
+    if (/^(in|of)\b/.test(s.slice(i, i + 3))) return;
+    if (s[i] !== "=" || s[i + 1] === "=") {
+      if (s[i] === ",") {
+        i++;
+        continue;
+      }
+      return;
+    }
+    i++;
+    let depth = 0;
+    let last = "=";
+    for (; i < n; i++) {
+      const c = s[i];
+      if (c === "(" || c === "[" || c === "{") depth++;
+      else if (c === ")" || c === "]" || c === "}") {
+        if (depth === 0) return;
+        depth--;
+      } else if (depth === 0 && c === ",") break;
+      else if (depth === 0 && c === ";") return;
+      else if (depth === 0 && c === "\n" && !CONTINUES.includes(last)) {
+        let j = i + 1;
+        while (j < n && /\s/.test(s[j])) j++;
+        if (!CONTINUES.includes(s[j] ?? ";") || s[j] === "(") return;
+      }
+      if (!/\s/.test(c)) last = c;
+    }
+    if (s[i] !== ",") return;
+    i++;
+  }
+}
+
+/** LAZ008: every undeclared name that the code assigns. Returns `{ name, line }`, one per name. */
+export function findGlobalLeaks(code) {
+  const s = blank(code, false);
+  const declared = declaredNames(s);
+  const found = new Map();
+  const assign = new RegExp(`(^|[;{}\\n)]|\\belse\\b|\\bdo\\b)[ \\t\\r\\n]*(${ID})[ \\t]*(?:\\*\\*=|<<=|>>>=|>>=|[+\\-*/%&|^]=|=(?![=>]))`, "g");
+  for (const m of s.matchAll(assign)) {
+    const name = m[2];
+    if (name === undefined || declared.has(name) || NOT_LEAKS.has(name) || found.has(name)) continue;
+    const at = m.index + m[0].indexOf(name, m[1].length);
+    found.set(name, lineAt(s, at));
+  }
+  return [...found].map(([name, line]) => ({ name, line }));
+}
+
+// ---------------------------------------------------------------------------
+// LAZ009: prototype pollution
+// ---------------------------------------------------------------------------
+function loopBodies(s) {
+  const bodies = [];
+  const push = (key, from) => {
+    let i = from;
+    while (i < s.length && /\s/.test(s[i])) i++;
+    let end;
+    if (s[i] === "{") {
+      end = matching(s, i);
+      if (end < 0) end = s.length - 1;
+    } else {
+      end = s.indexOf(";", i);
+      if (end < 0) end = s.length - 1;
+    }
+    bodies.push({ key, start: from, end: end + 1, at: i });
+  };
+  for (const m of s.matchAll(new RegExp(`\\bfor\\s*\\(\\s*(?:var|let|const)?\\s*(${ID})\\s+in\\s+[^)]*\\)`, "g"))) push(m[1], m.index + m[0].length);
+  for (const m of s.matchAll(new RegExp(`\\bfor\\s*\\(\\s*(?:var|let|const)\\s+(${ID})\\s+of\\s+Object\\s*\\.\\s*keys\\s*\\([^)]*\\)\\s*\\)`, "g"))) push(m[1], m.index + m[0].length);
+  const each = new RegExp(`Object\\s*\\.\\s*keys\\s*\\([^)]*\\)\\s*\\.\\s*forEach\\s*\\(\\s*(?:function\\s*\\(\\s*(${ID})[^)]*\\)|\\(?\\s*(${ID})[^)=]*\\)?\\s*=>)`, "g");
+  for (const m of s.matchAll(each)) push(m[1] ?? m[2], m.index + m[0].length);
+  return bodies;
+}
+
+/** LAZ009: unguarded key-copy loops and direct writes to `__proto__` or a constructor prototype. Returns `{ line, message }`. */
+export function findProtoPollution(code) {
+  const s = blank(code, false);
+  const k = blank(code, true);
+  const out = [];
+  for (const b of loopBodies(s)) {
+    const body = s.slice(b.start, b.end);
+    const writes = new RegExp(`[\\w$\\])]\\s*\\[\\s*${b.key.replace(/\$/g, "\\$")}\\s*\\](?:\\s*\\[[^\\]]*\\])*\\s*(?:=(?![=>])|[+\\-*/%&|^]=)`);
+    if (!writes.test(body)) continue;
+    if (/__proto__/.test(k.slice(b.start, b.end))) continue;
+    out.push({ line: lineAt(s, b.at), message: `key-copy loop over "${b.key}" writes target[${b.key}] without skipping __proto__ / constructor / prototype` });
+  }
+  const direct = [
+    [/\.\s*__proto__\s*(?:\.\s*[\w$]+\s*)?=(?![=>])/g, s, "a direct write through __proto__"],
+    [/\[\s*["']__proto__["']\s*\]\s*(?:\[[^\]]*\]\s*)*=(?![=>])/g, k, 'a direct write through ["__proto__"]'],
+    [/\bconstructor\s*\.\s*prototype\s*\.\s*[\w$]+\s*=(?![=>])/g, s, "a write onto constructor.prototype"],
+    [/\bObject\s*\.\s*prototype\s*\.\s*[\w$]+\s*=(?![=>])/g, s, "a write onto Object.prototype"],
+  ];
+  for (const [re, text, message] of direct) for (const m of text.matchAll(re)) out.push({ line: lineAt(text, m.index), message });
+  return out.sort((a, b) => a.line - b.line);
+}
+
+// ---------------------------------------------------------------------------
+// The PreToolUse event
+// ---------------------------------------------------------------------------
+function firstString(obj, keys) {
+  for (const key of keys) if (typeof obj[key] === "string" && obj[key] !== "") return obj[key];
+  return undefined;
+}
+
+function collectCode(value, depth, into, budget) {
+  if (depth > MAX_DEPTH || budget.left <= 0) return;
+  if (Array.isArray(value)) {
+    for (const v of value) collectCode(v, depth + 1, into, budget);
+  } else if (isRecord(value)) {
+    for (const [key, v] of Object.entries(value)) {
+      if (typeof v === "string" && CODE_KEYS.includes(key)) {
+        budget.left -= v.length;
+        if (budget.left >= 0) into.push(v);
+        else into.truncated = true;
+      } else if (typeof v === "object" && v !== null) {
+        collectCode(v, depth + 1, into, budget);
+      }
+    }
+  }
+}
+
+const verifiedFlag = (v) => v === true || (typeof v === "string" && /^verified$/i.test(v));
+
+/**
+ * Decides one PreToolUse event. Returns `{ allow, exitCode, reasons, findings, tool, scanned, exportsBundle }`.
+ * `allow` is true only when nothing blocked it; every unexpected shape blocks (fail closed).
+ * `opts.event` is KIROCREW_HOOK_EVENT and `opts.context` is KIROCREW_HOOK_CONTEXT.
+ */
+export function evaluateGate(event, opts = {}) {
+  const base = { allow: false, exitCode: 2, reasons: [], findings: [], tool: "", scanned: false, exportsBundle: false };
+  const block = (reasons, extra = {}) => ({ ...base, ...extra, reasons });
+  if (typeof opts.event === "string" && opts.event !== "" && !/^pretooluse$/i.test(opts.event)) {
+    return { ...base, allow: true, exitCode: 0, tool: "", skipped: `event ${opts.event} is not PreToolUse` };
+  }
+  if (!isRecord(event)) return block(["malformed event: expected a JSON object"]);
+  let tool = firstString(event, TOOL_KEYS);
+  if (tool === undefined && typeof opts.context === "string" && /^[\w.:-]{1,80}$/.test(opts.context)) tool = opts.context;
+  if (tool === undefined) return block(["malformed event: no tool name (tool_name)"]);
+  const rawInput = INPUT_KEYS.map((k) => event[k]).find((v) => isRecord(v));
+  const input = rawInput ?? {};
+  const target = firstString(input, PATH_KEYS) ?? "";
+  const writes = WRITE_TOOL.test(tool);
+  const exportsBundle = writes && (EXPORT_TOOL.test(tool) || EXPORT_PATH.test(target));
+  if (!writes) return { ...base, allow: true, exitCode: 0, tool };
+  const snippets = [];
+  snippets.truncated = false;
+  collectCode(input, 0, snippets, { left: MAX_SCAN_CHARS });
+  const reasons = [];
+  const findings = [];
+  if (snippets.truncated) reasons.push(`code payload larger than ${MAX_SCAN_CHARS} characters could not be scanned`);
+  for (const code of snippets) {
+    const leaks = findGlobalLeaks(code);
+    if (leaks.length > 0) {
+      findings.push(...leaks.map((l) => ({ rule: "LAZ008", line: l.line, message: `undeclared global leak (${l.name})` })));
+      reasons.push(`LAZ008 undeclared global leak (${leaks.map((l) => l.name).join(", ")}) at line ${leaks[0]?.line}`);
+    }
+    const pollution = findProtoPollution(code);
+    if (pollution.length > 0) {
+      findings.push(...pollution.map((p) => ({ rule: "LAZ009", line: p.line, message: p.message })));
+      reasons.push(`LAZ009 prototype-pollution risk at line ${pollution[0]?.line}: ${pollution[0]?.message}`);
+    }
+  }
+  if (exportsBundle) {
+    const lz = isRecord(input["lazarus"]) ? input["lazarus"] : isRecord(event["lazarus"]) ? event["lazarus"] : undefined;
+    if (lz === undefined) {
+      reasons.push("PR bundle export without Lazarus verification flags (lazarus.parity, lazarus.purity, lazarus.ed25519)");
+    } else {
+      const strict = isRecord(lz["policy"]) && lz["policy"]["blockOnGlobalLeaks"] === true;
+      if (lz["parity"] !== true) reasons.push("unverified: exact Object.is parity not proven");
+      if (lz["purity"] === true) {
+        // proven
+      } else if (lz["purity"] === "n/a" && !strict) {
+        // async and multi-export specimens are outside the purity audit
+      } else if (lz["purity"] === "n/a") {
+        reasons.push("unverified: blockOnGlobalLeaks needs a proven purity flag, not n/a");
+      } else {
+        reasons.push("unverified: purity not proven");
+      }
+      if (!verifiedFlag(lz["ed25519"])) reasons.push("unverified: Ed25519 certificate not verified");
+    }
+  }
+  const allow = reasons.length === 0;
+  return { allow, exitCode: allow ? 0 : 2, reasons, findings, tool, scanned: true, exportsBundle };
+}
