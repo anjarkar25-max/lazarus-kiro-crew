@@ -511,7 +511,7 @@ describe("lazarus-client", () => {
   });
 
   it("builds the Studio's #specimen= lab link for the built-in specimens, capped at 4 KB", () => {
-    expect(SPECIMENS.map((s) => s.id)).toEqual(["stringHash32", "legacy-int-halve", "legacyReadConfigCb", "legacySubclassMeter", "legacyPromiseChain", "legacyLeakyMutator", "legacyUnsafeMerge"]);
+    expect(SPECIMENS.map((s) => s.id).slice(0, 7)).toEqual(["stringHash32", "legacy-int-halve", "legacyReadConfigCb", "legacySubclassMeter", "legacyPromiseChain", "legacyLeakyMutator", "legacyUnsafeMerge"]);
     for (const s of SPECIMENS) {
       const link = studioLabLink(DEFAULT_STUDIO_URL, s);
       expect(link?.startsWith("https://lazarus-yf0a.onrender.com/#specimen=")).toBe(true);
@@ -755,7 +755,7 @@ const AUDIT = {
 };
 describe("V17 specimens: five built-ins in order, with their schemas", () => {
   it("appends legacySubclassMeter and legacyPromiseChain after legacyReadConfigCb", () => {
-    expect(SPECIMENS.map((x) => x.id)).toEqual(["stringHash32", "legacy-int-halve", "legacyReadConfigCb", "legacySubclassMeter", "legacyPromiseChain", "legacyLeakyMutator", "legacyUnsafeMerge"]);
+    expect(SPECIMENS.map((x) => x.id).slice(0, 7)).toEqual(["stringHash32", "legacy-int-halve", "legacyReadConfigCb", "legacySubclassMeter", "legacyPromiseChain", "legacyLeakyMutator", "legacyUnsafeMerge"]);
     const meter = SPECIMENS[3];
     const chain = SPECIMENS[4];
     expect(meter?.schema).toEqual({ factor: "integer", a: "integer", b: "integer" });
@@ -995,7 +995,7 @@ const ALL_ON: CrewPolicy = { requireFullMutantKill: true, blockOnGlobalLeaks: tr
 
 describe("V18 specimens: six built-ins, the sixth is legacyLeakyMutator", () => {
   it("appends legacyLeakyMutator after legacyPromiseChain with its schema, and the source still parses and leaks", () => {
-    expect(SPECIMENS.map((x) => x.id)).toEqual(["stringHash32", "legacy-int-halve", "legacyReadConfigCb", "legacySubclassMeter", "legacyPromiseChain", "legacyLeakyMutator", "legacyUnsafeMerge"]);
+    expect(SPECIMENS.map((x) => x.id).slice(0, 7)).toEqual(["stringHash32", "legacy-int-halve", "legacyReadConfigCb", "legacySubclassMeter", "legacyPromiseChain", "legacyLeakyMutator", "legacyUnsafeMerge"]);
     const s = SPECIMENS[5];
     expect(s?.schema).toEqual({ list: "json", factor: "integer" });
     expect(s?.code).toContain("total = 0;");
@@ -1003,7 +1003,7 @@ describe("V18 specimens: six built-ins, the sixth is legacyLeakyMutator", () => 
     expect(s?.code).toContain("module.exports = legacyLeakyMutator;");
     expect(() => parse(s?.code ?? "", { ecmaVersion: "latest", sourceType: "script" })).not.toThrow();
     for (const x of SPECIMENS) expect(studioLabLink(DEFAULT_STUDIO_URL, x), x.id).toBeDefined();
-    expect(new Set(SPECIMENS.map((x) => x.id)).size).toBe(7);
+    expect(new Set(SPECIMENS.map((x) => x.id)).size).toBe(SPECIMENS.length);
   });
 });
 describe("lazarus-client V18: the purityProof of /api/resurrect", () => {
@@ -1202,7 +1202,7 @@ describe("Signed Verification Audit Ledger", () => {
 describe("V18 dashboard, skills, preview CSS and bundle invariants", () => {
   const src = readText("ui/src/App.tsx");
   it("the dashboard has the policy panel with the three toggles, the gate badge, the purity block and the ledger with export and clear", () => {
-    for (const s of ["Crew Guardrail Policies", "Require 100% mutant kill before PR export", "Flag/fail if undeclared global leaks remain unfixed", "Keep scheduled weekday audit strictly read-only", "evaluatePolicy(", "PolicyBadge", "PurityBlock", "Purity: ${verdict}", "Signed Verification Audit Ledger", "Export Ledger (.json)", "Clear", "appendLedger(", "buildLedgerEntry(", "verifyLedger(", "ledgerJson(", "LEDGER_FILE", "finishRun", "policy: gate ?? undefined", "readPolicy(src[\"policy\"])", "persistConfig(next)", "apiRef.current.put(CONFIG_PATH, next)"]) expect(src, s).toContain(s);
+    for (const s of ["Crew Guardrail Policies", "Require 100% mutant kill before PR export", "Flag/fail if undeclared global leaks remain unfixed", "Keep scheduled weekday audit strictly read-only", "evaluateWithMemory(", "PolicyBadge", "PurityBlock", "Purity: ${verdict}", "Signed Verification Audit Ledger", "Export Ledger (.json)", "Clear", "appendLedger(", "buildLedgerEntry(", "verifyLedger(", "ledgerJson(", "LEDGER_FILE", "finishRun", "policy: gate ?? undefined", "readPolicy(src[\"policy\"])", "persistConfig(next)", "apiRef.current.put(CONFIG_PATH, next)"]) expect(src, s).toContain(s);
     expect(src).not.toContain("dangerouslySetInnerHTML");
     expect(src.indexOf("<PurityBlock")).toBeGreaterThan(src.indexOf("<PerfParityBlock"));
     expect(src.indexOf("<PurityBlock")).toBeLessThan(src.indexOf("<Signature"));
@@ -1233,7 +1233,7 @@ describe("V18 dashboard, skills, preview CSS and bundle invariants", () => {
 });
 describe("V20 specimens: seven built-ins, the seventh is legacyUnsafeMerge", () => {
   it("appends legacyUnsafeMerge after legacyLeakyMutator with its schema, and the source parses and has the unguarded loop", () => {
-    expect(SPECIMENS.map((x) => x.id)).toEqual(["stringHash32", "legacy-int-halve", "legacyReadConfigCb", "legacySubclassMeter", "legacyPromiseChain", "legacyLeakyMutator", "legacyUnsafeMerge"]);
+    expect(SPECIMENS.map((x) => x.id).slice(0, 7)).toEqual(["stringHash32", "legacy-int-halve", "legacyReadConfigCb", "legacySubclassMeter", "legacyPromiseChain", "legacyLeakyMutator", "legacyUnsafeMerge"]);
     const s = SPECIMENS[6];
     expect(s?.name).toBe("legacyUnsafeMerge");
     expect(s?.schema).toEqual({ target: "json", source: "json" });
@@ -1244,7 +1244,7 @@ describe("V20 specimens: seven built-ins, the seventh is legacyUnsafeMerge", () 
     expect(s?.note).toContain("LAZ009");
     expect(() => parse(s?.code ?? "", { ecmaVersion: "latest", sourceType: "script" })).not.toThrow();
     for (const x of SPECIMENS) expect(studioLabLink(DEFAULT_STUDIO_URL, x), x.id).toBeDefined();
-    expect(new Set(SPECIMENS.map((x) => x.id)).size).toBe(7);
+    expect(new Set(SPECIMENS.map((x) => x.id)).size).toBe(SPECIMENS.length);
   });
   it("is the same code as the Lazarus Studio preset (kept in step with the main repository)", () => {
     const s = SPECIMENS[6];
@@ -1285,5 +1285,75 @@ describe("V20 dashboard: Test PreToolUse Hook control, bundle and docs", () => {
   it("app.json keeps its manifest keys and permissions", () => {
     expect(Object.keys(app).sort()).toEqual(["agents", "author", "contributes", "crons", "description", "displayName", "highlights", "license", "minKiroCrewVersion", "name", "permissions", "repo", "setup", "skills", "tags", "ui", "version"]);
     expect(app["ui"]).toMatchObject({ entry: "dist/index.mjs" });
+  });
+});
+describe("V22 specimens: nine built-ins, the eighth and ninth are the Studio's V21 and V22 presets", () => {
+  it("lists the nine ids in order with their schemas", () => {
+    expect(SPECIMENS).toHaveLength(9);
+    expect(SPECIMENS.map((x) => x.id)).toEqual(["stringHash32", "legacy-int-halve", "legacyReadConfigCb", "legacySubclassMeter", "legacyPromiseChain", "legacyLeakyMutator", "legacyUnsafeMerge", "legacyFrankensteinEngine", "legacyBufferPacket"]);
+    expect(new Set(SPECIMENS.map((x) => x.id)).size).toBe(9);
+    for (const x of SPECIMENS) {
+      expect(x.name, x.id).toBe(x.id);
+      expect(x.label, x.id).toBe(x.id);
+      expect(studioLabLink(DEFAULT_STUDIO_URL, x), x.id).toBeDefined();
+      expect(() => parse(x.code, { ecmaVersion: "latest", sourceType: "script" }), x.id).not.toThrow();
+    }
+    expect(SPECIMENS[7]?.schema).toEqual({ qty: "integer", rate: "integer", tag: "json", meta: "json" });
+    expect(SPECIMENS[8]?.schema).toEqual({ type: "integer", text: "string", seed: "integer" });
+  });
+  it("legacyFrankensteinEngine combines | 0, the LAZ008 leak, the LAZ009 copy loop and JSDoc typeof guards, as the Studio preset does", () => {
+    const s = SPECIMENS[7];
+    expect(s?.code.split("\n")[0]).toBe("// ES5 pricing ledger: hoisted vars, 32-bit truncation, a leaked accumulator, an unguarded metadata copy");
+    expect(s?.code.split("\n")).toHaveLength(52);
+    for (const part of ["  ledgerTotal = 0;", "for (var key in meta)", "copy[key] = meta[key];", "keys + i) | 0", "@param {string|number} tag", 'typeof tag === "string"', "@returns {number}", "module.exports = legacyFrankensteinEngine;"]) expect(s?.code, part).toContain(part);
+    expect(s?.code).not.toMatch(/\b(let|const|async|await|class)\b|=>/);
+    expect(s?.note).toMatch(/LAZ008/);
+    expect(s?.note).toMatch(/LAZ009/);
+  });
+  it("legacyBufferPacket has the DEP0005 new Buffer() calls and the bitwise checksum, as the Studio preset does", () => {
+    const s = SPECIMENS[8];
+    expect(s?.code.split("\n")[0]).toBe("// ES5 binary packet encoder (Node.js 0.10 era): [type][length hi][length lo][payload...][checksum]");
+    expect(s?.code.split("\n")).toHaveLength(24);
+    expect([...(s?.code ?? "").matchAll(/new Buffer\(/g)]).toHaveLength(2);
+    for (const part of ['new Buffer(text, "utf8")', "new Buffer(payload.length + 4)", "((sum << 5) - sum + payload[i]) | 0", "(payload.length >> 8) & 0xff", "(sum >>> 0)", "module.exports = legacyBufferPacket;"]) expect(s?.code, part).toContain(part);
+    expect(s?.note).toContain("LAZ011");
+  });
+});
+describe("V22 dashboard: Branch Coverage and Type Alchemist V2 badges, Crew Memory, bundle and docs", () => {
+  const src = readText("ui/src/App.tsx");
+  const readme = readText("README.md");
+  it("shows both V21 badges in the live summary and both ledger columns, with n/a for a missing metric", () => {
+    for (const s of ["branchesProvenText(report.branchCoverage)", "typesInferredText(report.typeInference)", 'data-testid="v21-badges"', '"Branches", "Types"', 'e.branches ?? "n/a"', 'e.types ?? "n/a"']) expect(src, s).toContain(s);
+    const client = readText("ui/src/lazarus-client.ts");
+    for (const s of ["Branches Proven: n/a", "Types Inferred: n/a", "Types Inferred: ${t.inferredAnnotations} strict (${t.anyCount} any)", 'result["branchCoverage"]', 'result["typeInference"]']) expect(client, s).toContain(s);
+  });
+  it("renders the Crew Memory card and feeds the live memory to the Policy Gate and to the PreToolUse hook control", () => {
+    for (const s of ["Crew Memory (Cross-Session Rules)", "MemoryPanel", "evaluateWithMemory(", "memoryRef.current", "simulateHookGate({ legacyCode: code, report, cert, policy: config.policy, memory: config.memory })"]) expect(src, s).toContain(s);
+    expect(readText("ui/src/hook-gate.ts")).toContain("memory: input.memory");
+    for (const key of ["minBranchCoveragePct", "blockDeprecatedBufferCtor", "blockDynamicEval", "preserveBitwiseInt32Ops"]) expect(readText("ui/src/memory.ts"), key).toContain(key);
+  });
+  it("preview.css defines the utility classes the Crew Memory card added", () => {
+    const css = readText("ui/preview/preview.css");
+    for (const c of ["break-all", "min-w-0", "w-24"]) expect(css, c).toContain(`.${c} {`);
+  });
+  it("the README documents nine specimens, both V21 badges, Crew Memory and the hook environment variable", () => {
+    for (const s of ["legacyFrankensteinEngine", "legacyBufferPacket", "Branches Proven", "Types Inferred", "Crew Memory (Cross-Session Rules)", "minBranchCoveragePct", "LAZ011", "LAZ012", "LAZARUS_CREW_MEMORY", "nine"]) expect(readme, s).toContain(s);
+  });
+  it("the rebuilt bundle is newer than every ui/src file, keeps the host modules external and has the memory card but no preview or mock code", () => {
+    const bundlePath = path.join(root, "ui", "dist", "index.mjs");
+    const built = fs.statSync(bundlePath).mtimeMs;
+    for (const f of fs.readdirSync(path.join(root, "ui", "src"))) expect(fs.statSync(path.join(root, "ui", "src", f)).mtimeMs, f).toBeLessThanOrEqual(built + 2000);
+    const code = fs.readFileSync(bundlePath, "utf8");
+    const ast = parse(code, { ecmaVersion: "latest", sourceType: "module" });
+    expect(ast.body.filter((n) => n.type === "ImportDeclaration").map((n) => String(n.source.value)).sort()).toEqual(["@kirocrew/app-sdk", "@kirocrew/app-sdk/ui", "lucide-react", "react", "react/jsx-runtime"]);
+    expect(ast.body.filter((n) => n.type === "ExportNamedDeclaration" || n.type === "ExportDefaultDeclaration")).toHaveLength(1);
+    expect(code).not.toMatch(/\bimport\s*\(/);
+    for (const s of ["Crew Memory (Cross-Session Rules)", "Branches Proven: ", "Types Inferred: ", "legacyFrankensteinEngine", "legacyBufferPacket", "Policy Gate: BLOCKED", "minBranchCoveragePct"]) expect(code, s).toContain(s);
+    for (const s of ["mock-sdk", "mock-ui", "preview", "kc-frame", "/__preview", "react-dom", "PROXIED_API_PATHS", "node:"]) expect(code, s).not.toContain(s);
+  });
+  it("app.json is unchanged in shape and still points at dist/index.mjs", () => {
+    expect(Object.keys(app).sort()).toEqual(["agents", "author", "contributes", "crons", "description", "displayName", "highlights", "license", "minKiroCrewVersion", "name", "permissions", "repo", "setup", "skills", "tags", "ui", "version"]);
+    expect(app["ui"]).toMatchObject({ entry: "dist/index.mjs" });
+    expect(Object.keys(rec(readJson("package.json")["dependencies"]))).toEqual([]);
   });
 });

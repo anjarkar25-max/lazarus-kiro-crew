@@ -186,6 +186,52 @@ export interface VerifyReport {
   readonly rules?: RuleSummary;
   /** The purity proof (V18): global leaks, prototype safety and input-mutation parity. Absent for an older Studio, async and multi-export specimens. */
   readonly purity?: PuritySummary;
+  /** V21 AST branch coverage of the resurrected code over the proof inputs. Absent for an older Studio and for async and multi-export specimens. */
+  readonly branchCoverage?: BranchCoverageSummary;
+  /** V21 Type Alchemist V2 summary of the exported TypeScript. Absent for an older Studio and for async and multi-export specimens. */
+  readonly typeInference?: TypeInferenceSummary;
+}
+
+// ---------------------------------------------------------------------------
+// Lazarus V21: Branch Coverage and the Type Alchemist V2 (additive fields of POST /api/resurrect)
+// ---------------------------------------------------------------------------
+export interface BranchCoverageSummary {
+  readonly hit: number;
+  readonly total: number;
+  /** 0 to 100, one decimal; 100 when the code has no branch (the Studio's formula). */
+  readonly percentage: number;
+}
+export interface TypeInferenceSummary {
+  /** Parameters and return types that were inferred as something more precise than unknown. */
+  readonly inferredAnnotations: number;
+  readonly jsdocTagsUsed: number;
+  readonly typeofGuardsUsed: number;
+  /** Explicit any annotations and casts in the exported TypeScript. */
+  readonly anyCount: number;
+}
+const count = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 0;
+/** `branchCoverage` of a result (`hitBranches` / `totalBranches`, or `hit` / `total`), or undefined when absent or malformed. */
+export function readBranchCoverage(v: unknown): BranchCoverageSummary | undefined {
+  if (!isRecord(v)) return undefined;
+  const hit = v["hitBranches"] ?? v["hit"];
+  const total = v["totalBranches"] ?? v["total"];
+  if (!count(hit) || !count(total) || hit > total) return undefined;
+  return { hit, total, percentage: total === 0 ? 100 : Math.round((hit / total) * 1000) / 10 };
+}
+/** `typeInference` of a result, or undefined when absent or malformed. */
+export function readTypeInference(v: unknown): TypeInferenceSummary | undefined {
+  if (!isRecord(v)) return undefined;
+  const { inferredAnnotations, anyCount } = v;
+  if (!count(inferredAnnotations) || !count(anyCount)) return undefined;
+  return { inferredAnnotations, anyCount, jsdocTagsUsed: count(v["jsdocTagsUsed"]) ? v["jsdocTagsUsed"] : 0, typeofGuardsUsed: count(v["typeofGuardsUsed"]) ? v["typeofGuardsUsed"] : 0 };
+}
+/** `Branches Proven: 7/7 (100%)`, the Studio's wording; `Branches Proven: n/a` when the run measured none. */
+export function branchesProvenText(c: BranchCoverageSummary | undefined): string {
+  return c === undefined ? "Branches Proven: n/a" : `Branches Proven: ${c.hit}/${c.total} (${c.percentage}%)`;
+}
+/** `Types Inferred: 6 strict (0 any)`, the Studio's wording; `Types Inferred: n/a` when the run reported none. */
+export function typesInferredText(t: TypeInferenceSummary | undefined): string {
+  return t === undefined ? "Types Inferred: n/a" : `Types Inferred: ${t.inferredAnnotations} strict (${t.anyCount} any)`;
 }
 
 export interface RuleSummary {
@@ -304,6 +350,8 @@ export async function verifySpecimen(rawUrl: unknown, specimen: Specimen, opts: 
   const asyncCallback = isRecord(result["asyncCallback"]);
   const rules = readRules(result["ruleBlame"]);
   const purity = readPurity(result["purityProof"]);
+  const branchCoverage = success ? readBranchCoverage(result["branchCoverage"]) : undefined;
+  const typeInference = success ? readTypeInference(result["typeInference"]) : undefined;
   let mutation: MutationSummary;
   if (!success) {
     mutation = { ran: false, reason: "Parity was not proven, so there is no verified code to attack." };
@@ -346,6 +394,8 @@ export async function verifySpecimen(rawUrl: unknown, specimen: Specimen, opts: 
     ...(asyncCallback ? { asyncCallback: true } : {}),
     ...(rules !== undefined ? { rules } : {}),
     ...(purity !== undefined ? { purity } : {}),
+    ...(branchCoverage !== undefined ? { branchCoverage } : {}),
+    ...(typeInference !== undefined ? { typeInference } : {}),
   };
 }
 
@@ -885,6 +935,10 @@ export interface LedgerFields {
   readonly signature: SignatureStatus;
   readonly policyGate: "PASS" | "BLOCKED";
   readonly policyDetail: string;
+  /** `7/7 (100%)`, set only when the Studio measured V21 branch coverage. A row without it shows n/a. */
+  readonly branches?: string;
+  /** `6 strict (0 any)`, set only when the Studio reported the V21 type inference. A row without it shows n/a. */
+  readonly types?: string;
 }
 export interface LedgerEntry extends LedgerFields {
   readonly seq: number;
@@ -917,6 +971,8 @@ export function buildLedgerEntry(run: LedgerRun): LedgerFields {
     signature,
     policyGate: run.gate.pass ? "PASS" : "BLOCKED",
     policyDetail: run.gate.label,
+    ...(report.branchCoverage !== undefined ? { branches: `${report.branchCoverage.hit}/${report.branchCoverage.total} (${report.branchCoverage.percentage}%)` } : {}),
+    ...(report.typeInference !== undefined ? { types: `${report.typeInference.inferredAnnotations} strict (${report.typeInference.anyCount} any)` } : {}),
   };
 }
 /** SHA-256 hex through WebCrypto (browsers, the Kiro Crew host and Node 20+). */
@@ -926,8 +982,13 @@ export async function sha256Hex(text: string): Promise<string> {
   const digest = new Uint8Array(await subtle.digest("SHA-256", new TextEncoder().encode(text)));
   return Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
 }
+// The V21 fields join the hash only when present, so an entry written before them keeps its hash and an old ledger still verifies.
 const chainText = (e: LedgerFields & { readonly seq: number; readonly prevHash: string }): string =>
-  JSON.stringify([e.seq, e.timestamp, e.specimenId, e.parity, e.purity, e.mutantKill, e.perfRatio, e.sarifFindings, e.keyId, e.signature, e.policyGate, e.policyDetail, e.prevHash]);
+  JSON.stringify([
+    e.seq, e.timestamp, e.specimenId, e.parity, e.purity, e.mutantKill, e.perfRatio, e.sarifFindings, e.keyId, e.signature, e.policyGate, e.policyDetail,
+    ...(e.branches !== undefined || e.types !== undefined ? [e.branches ?? null, e.types ?? null] : []),
+    e.prevHash,
+  ]);
 /** Appends one entry, chained to the last: `hash` = SHA-256 of its fields and `prevHash`. Never mutates `entries`. */
 export async function appendLedger(entries: readonly LedgerEntry[], fields: LedgerFields): Promise<LedgerEntry[]> {
   const last = entries[entries.length - 1];
@@ -960,7 +1021,7 @@ export function readLedger(raw: unknown): LedgerEntry[] {
       finite(e["seq"]) && typeof e["timestamp"] === "string" && typeof e["specimenId"] === "string" && (e["parity"] === "PROVEN" || e["parity"] === "NOT PROVEN") && typeof e["purity"] === "string" &&
       (e["mutantKill"] === null || typeof e["mutantKill"] === "string") && (e["perfRatio"] === null || finite(e["perfRatio"])) && (e["sarifFindings"] === null || finite(e["sarifFindings"])) &&
       (e["keyId"] === null || typeof e["keyId"] === "string") && typeof e["signature"] === "string" && SIGNATURE_STATUSES.includes(e["signature"]) && (e["policyGate"] === "PASS" || e["policyGate"] === "BLOCKED") &&
-      typeof e["policyDetail"] === "string" && typeof e["prevHash"] === "string" && typeof e["hash"] === "string";
+      typeof e["policyDetail"] === "string" && (e["branches"] === undefined || typeof e["branches"] === "string") && (e["types"] === undefined || typeof e["types"] === "string") && typeof e["prevHash"] === "string" && typeof e["hash"] === "string";
     if (ok) out.push(e as unknown as LedgerEntry);
   }
   return out.slice(-LEDGER_MAX_ENTRIES);

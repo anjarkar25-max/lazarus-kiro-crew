@@ -1,5 +1,6 @@
 import { evaluateGate, type GateVerdict } from "../../hooks/gate-policy.mjs";
 import { purityApplies, type CertificateVerdict, type CrewPolicy, type Extra, type VerifyReport } from "./lazarus-client.js";
+import type { CrewMemory } from "./memory.js";
 
 /**
  * The dashboard's "Test PreToolUse Hook" control. It builds the PreToolUse event a Kiro Crew agent would send when it exports the
@@ -22,6 +23,8 @@ export interface HookGateInput {
   readonly report: VerifyReport;
   readonly cert: Extra<CertificateVerdict>;
   readonly policy: CrewPolicy;
+  /** The live Crew Memory: its LAZ011 and LAZ012 flags reach the evaluator as LAZARUS_CREW_MEMORY reaches the hook. */
+  readonly memory?: CrewMemory;
 }
 export const EXPORT_TOOL = "export_bundle";
 export const EXPORT_PATH = "resurrected.ts";
@@ -50,7 +53,7 @@ export function simulateHookGate(input: HookGateInput): HookGateResult {
     tool_input: { path: EXPORT_PATH, content: code, ...(lazarus !== undefined ? { lazarus } : {}) },
   });
   const flags = verificationFlags(input.report, input.cert, input.policy);
-  const before = evaluateGate(event(input.legacyCode), { event: "PreToolUse" });
-  const after = evaluateGate(event(input.report.modernCode, flags), { event: "PreToolUse" });
+  const before = evaluateGate(event(input.legacyCode), { event: "PreToolUse", memory: input.memory });
+  const after = evaluateGate(event(input.report.modernCode, flags), { event: "PreToolUse", memory: input.memory });
   return { before: side(before, undefined), after: side(after, flags) };
 }

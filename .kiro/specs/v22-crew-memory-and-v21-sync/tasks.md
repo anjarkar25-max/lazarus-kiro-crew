@@ -1,0 +1,12 @@
+# Tasks: V22 Crew Memory and V21 Sync
+- [x] 1. Gate policy: `LAZ011` and `LAZ012` detectors, `readGateMemory`, `evaluateGate` memory option, `.d.mts`.
+- [x] 2. Hook: read `LAZARUS_CREW_MEMORY`, fail closed on a malformed value.
+- [x] 3. Specimens: append `legacyFrankensteinEngine` (8th) and `legacyBufferPacket` (9th) from the Studio presets.
+- [x] 4. Client: parse `branchCoverage` and `typeInference`, badge text helpers, optional ledger `branches` and `types`.
+- [x] 5. `ui/src/memory.ts`: defaults, sanitizer, CRUD, `evaluateWithMemory`, `memoryHookEnv`.
+- [x] 6. `hook-gate.ts` uses the live memory.
+- [x] 7. `App.tsx`: badges, ledger columns, Crew Memory card, memory in config and Policy Gate, single `persistConfig` PUT.
+- [x] 8. `ui/preview/preview.css` utility classes.
+- [x] 9. Tests: `tests/memory.test.ts`, update `app`, `preview`, `pretooluse-hook` tests.
+- [x] 10. `README.md` and `skills/resurrect-repo/SKILL.md` hook registration note.
+- [x] 11. Rebuild `ui/dist/index.mjs`, `npm run typecheck`, `npm test`, remove temp files, tick every task.

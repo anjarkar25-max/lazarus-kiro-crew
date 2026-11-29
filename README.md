@@ -46,8 +46,8 @@ After **Verify live on Lazarus Studio** the dashboard shows a three-step handoff
 the facts each stage produced: AST scan, rules applied and rolled back, `Object.is` parity, mutants killed, Performance Parity
 (`POST /api/perf-parity`), the Naive AI trap and the Ed25519 status. The **SARIF 2.1.0 Risk Audit** section runs
 `POST /api/audit-sarif` on the active specimen or an example repository and saves `lazarus-crew-audit.sarif`. Five built-in
-specimens: `stringHash32`, `legacy-int-halve`, `legacyReadConfigCb`, `legacySubclassMeter`, `legacyPromiseChain`.
-Performance Parity needs a Studio with V14 and the SARIF audit needs V16; an older Studio is reported as such.
+specimens: `stringHash32`, `legacy-int-halve`, `legacyReadConfigCb`, `legacySubclassMeter`, `legacyPromiseChain` (later versions add
+four more, nine in total: see V22 below). Performance Parity needs a Studio with V14 and the SARIF audit needs V16; an older Studio is reported as such.
 
 ### Guardrail policies and the audit ledger (V18)
 
@@ -86,6 +86,34 @@ The detectors are text heuristics; the Studio's AST audit (`lazarus audit`, `POS
 The dashboard's **Test PreToolUse Hook** button (in Crew Guardrail Policies) runs the same `hooks/gate-policy.mjs` on the active
 specimen after a live verification: before resurrection it shows `exit 2 · BLOCKED: <reason>`, after it shows
 `exit 0 · ALLOWED (Parity + Purity + Ed25519 Verified)`. The seventh built-in specimen, `legacyUnsafeMerge`, is the `LAZ009` case.
+### Crew Memory and V21 / V22 sync (V22)
+
+The dashboard stays in step with Lazarus Studio V21 and V22. **Nine built-in specimens** now match the Studio presets:
+`stringHash32`, `legacy-int-halve`, `legacyReadConfigCb`, `legacySubclassMeter`, `legacyPromiseChain`, `legacyLeakyMutator`, `legacyUnsafeMerge`,
+`legacyFrankensteinEngine` (the boss: `| 0`, a `LAZ008` global leak, `LAZ009` prototype pollution and JSDoc `typeof` guards) and
+`legacyBufferPacket` (`new Buffer()` DEP0005, `LAZ011`, plus a bitwise packet checksum).
+
+**Branch Coverage and Type Alchemist V2 badges.** The live verification summary reads the additive V21 fields of `POST /api/resurrect` and
+shows `Branches Proven: X/Y (P%)` and `Types Inferred: N strict (A any)`, in the Studio's own wording. The Audit Ledger gets a Branches and
+a Types column. Async specimens and an older Studio send neither field, and the badge and the ledger cell then read `n/a`. A ledger written
+before V22 keeps its hashes and still verifies.
+
+**Crew Memory (Cross-Session Rules).** The card below the guardrail policies stores the team's migration rules in the app config, next to the
+policies, through the same single save call:
+
+| Rule | Default | Enforced by |
+| --- | --- | --- |
+| `minBranchCoveragePct` | `80` | Policy Gate: `BLOCKED` when the measured branch coverage is lower. Coverage the Studio did not measure is a note, not a block. |
+| `blockDeprecatedBufferCtor` (`LAZ011`) | on | Policy Gate (`new Buffer(...)` left in the resurrected code) and the PreToolUse hook. |
+| `blockDynamicEval` (`LAZ012`) | on | PreToolUse hook: `eval(...)`, `new Function(...)`, `Function(...)`. |
+| `preserveBitwiseInt32Ops` | on | Policy Gate: `BLOCKED` when the legacy `\| 0`, `>>>`, `<<` or `&` operations are gone from the resurrected code. |
+| Custom notes | none | Shown to every session. Add, edit and delete up to 20 notes of 200 characters. |
+
+The hook is a separate process, so it cannot read the app config. The card shows the value to set in the hook's environment:
+`LAZARUS_CREW_MEMORY={"blockDeprecatedBufferCtor":true,"blockDynamicEval":true}`. Without the variable both rules are on, only an explicit
+`false` turns one off, and a value that is not a JSON object fails closed (`exit 2`, `BLOCKED:`). The **Test PreToolUse Hook** button uses
+the live memory, so `legacyBufferPacket` shows `exit 2 · BLOCKED: LAZ011 ...` before resurrection and `exit 0` after it.
+
 ### Local browser preview (dev only)
 ```bash
 npm install            # react and react-dom are root devDependencies used only by the preview

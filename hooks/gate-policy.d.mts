@@ -10,7 +10,7 @@ export interface PollutionFinding {
   readonly message: string;
 }
 export interface GateFinding {
-  readonly rule: "LAZ008" | "LAZ009";
+  readonly rule: "LAZ008" | "LAZ009" | "LAZ011" | "LAZ012";
   readonly line: number;
   readonly message: string;
 }
@@ -34,7 +34,24 @@ export interface GateOptions {
   readonly event?: string | undefined;
   /** KIROCREW_HOOK_CONTEXT */
   readonly context?: string | undefined;
+  /** Crew Memory flags (see readGateMemory). Both gate flags are on when this is omitted. */
+  readonly memory?: unknown;
 }
+export interface GateMemory {
+  /** LAZ011: block new Buffer(...). */
+  readonly blockDeprecatedBufferCtor: boolean;
+  /** LAZ012: block eval(...), new Function(...) and Function(...). */
+  readonly blockDynamicEval: boolean;
+}
+export interface DynamicEvalFinding {
+  readonly line: number;
+  readonly call: string;
+}
+export const GATE_MEMORY_DEFAULTS: GateMemory;
+/** Only an explicit `false` turns a flag off. Throws for a value that is neither undefined, null nor an object. */
+export function readGateMemory(raw: unknown): GateMemory;
+export function findDeprecatedBuffer(code: string): Array<{ readonly line: number }>;
+export function findDynamicEval(code: string): DynamicEvalFinding[];
 export function blank(code: string, keepStrings: boolean): string;
 export function findGlobalLeaks(code: string): LeakFinding[];
 export function findProtoPollution(code: string): PollutionFinding[];

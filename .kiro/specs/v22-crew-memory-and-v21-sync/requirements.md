@@ -1,0 +1,22 @@
+# Requirements: V22 Crew Memory and V21 Sync
+Scope: the `lazarus-kiro-crew` app. No new runtime npm dependency, no change to `app.json`, and all 168 existing tests stay green (assertions that pinned the old seven-specimen list change to nine).
+## R1. V21 and V22 specimen and proof sync
+1. `ui/src/specimens.ts` appends `legacyFrankensteinEngine` (8th: `| 0`, `LAZ008` global leak, `LAZ009` prototype pollution, JSDoc and `typeof` guards) and `legacyBufferPacket` (9th: `new Buffer()` DEP0005, `LAZ011`, bitwise packet checksum). Code, name and schema are identical to the Lazarus Studio presets 16 and 17 (`src/crew/frankenstein-specimen.ts`, `src/crew/buffer-specimen.ts`).
+2. `ui/src/lazarus-client.ts` reads the additive V21 fields of `POST /api/resurrect`: `branchCoverage` (`hitBranches`, `totalBranches`) and `typeInference` (`inferredAnnotations`, `anyCount`, `jsdocTagsUsed`, `typeofGuardsUsed`). A missing or malformed field is `undefined`, never a guess.
+3. The live verification summary shows `Branches Proven: X/Y (P%)` and `Types Inferred: N strict (A any)`, with the Studio's own wording and rounding. Without the field (async specimens, an older Studio) the badge reads `n/a`.
+4. Audit Ledger entries gain optional `branches` and `types` text. Entries written before this version keep their hash, so an existing ledger still verifies as intact. The ledger table shows both columns and `n/a` when a row has none.
+## R2. Inspectable and editable Crew Memory
+1. `ui/src/memory.ts` is a pure, deterministic module (no I/O, no clock, no random). Memory holds `minBranchCoveragePct` (integer 0 to 100, default 80), `blockDeprecatedBufferCtor` (`LAZ011`, default true), `blockDynamicEval` (`LAZ012`, default true), `preserveBitwiseInt32Ops` (default true) and `notes` (custom rule strings, at most 20 of at most 200 characters).
+2. The module offers read (sanitizing any stored value), set threshold, set flag, and add, edit and delete note. Invalid input (blank or duplicate note, a note over the limit, a threshold that is not a number) returns an error and leaves the memory unchanged. Equal inputs give equal outputs.
+3. Memory is stored in the app config object next to `policy`, written only through `persistConfig`. There is exactly one `put` call site in `App.tsx`.
+4. A compact `Crew Memory (Cross-Session Rules)` card shows the active rules and lets an engineer edit the threshold, toggle the flags, and add, edit and delete notes. It also shows the `LAZARUS_CREW_MEMORY` value that hands the same rules to the hook process.
+## R3. Memory enforced by the Policy Gate and the PreToolUse hook
+1. `evaluateWithMemory` (in `memory.ts`) wraps `evaluatePolicy`. It blocks when measured branch coverage is below `minBranchCoveragePct`, when `LAZ011` (`new Buffer(`) remains in the resurrected code, and when `preserveBitwiseInt32Ops` is on and the legacy int32 bit operations are gone from the resurrected code. Coverage that was not measured (async specimen, older Studio) is a note, not a block. Parity that was not proven always blocks, as before.
+2. `hooks/gate-policy.mjs` adds the `LAZ011` (`new Buffer(...)`) and `LAZ012` (`eval(...)`, `new Function(...)`, `Function(...)`) detectors. `evaluateGate` blocks them when the matching memory flag is on. Without a memory option both flags are on.
+3. `hooks/pretooluse-lazarus-gate.mjs` reads the memory from `LAZARUS_CREW_MEMORY` (a JSON object). Only an explicit `false` turns a flag off. A malformed value fails closed (`exit 2`, `BLOCKED:`). The blocked line names the rule (`LAZ011`, `LAZ012`).
+4. `ui/src/hook-gate.ts` passes the live memory to `evaluateGate`, so the Test PreToolUse Hook control follows the card.
+## R4. Build, tests and verification
+1. `ui/preview/preview.css` covers every utility class `App.tsx` uses. `ui/dist/index.mjs` is rebuilt with `cd ui && npm run build`, is newer than every `ui/src/*` file, keeps React, `lucide-react` and `@kirocrew/app-sdk` external, and has no mock or preview code.
+2. `tests/memory.test.ts` covers memory CRUD, threshold enforcement, and `LAZ011` / `LAZ012` blocking in `evaluateGate` and in the spawned hook process (including the env override and a malformed env).
+3. `tests/app.test.ts`, `tests/preview.test.ts` and `tests/pretooluse-hook.test.ts` cover nine specimens and the new badges. `README.md` documents the nine specimens, the Branch Coverage and Type Alchemist V2 badges, and Crew Memory.
+4. `npm run typecheck` reports 0 errors and `npm test` is green.

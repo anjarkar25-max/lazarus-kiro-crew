@@ -102,3 +102,7 @@ pre { background: #060a12; }
 .py-1 { padding-top: 0.25rem; padding-bottom: 0.25rem; }
 .text-left { text-align: left; }
 .whitespace-nowrap { white-space: nowrap; }
+/* V22 utilities (Crew Memory card) */
+.break-all { word-break: break-all; }
+.min-w-0 { min-width: 0; }
+.w-24 { width: 6rem; }

@@ -7,6 +7,9 @@
 //
 //   LAZ008  an assignment to an undeclared name (leaks onto the global object in sloppy ES5, throws in strict ES2022)
 //   LAZ009  an unguarded key-copy loop (for (k in src) dst[k] = ...) or a direct __proto__ / constructor.prototype write
+//   LAZ011  new Buffer(...) (DEP0005: uninitialized memory and a guessed argument type)
+//   LAZ012  eval(...), new Function(...) or Function(...) (dynamic code injection)
+// LAZ011 and LAZ012 follow the Crew Memory flags (blockDeprecatedBufferCtor, blockDynamicEval); both are on unless a flag is explicitly false.
 
 export const GATE_ID = "lazarus-pretooluse/1";
 export const MAX_SCAN_CHARS = 2_000_000;
@@ -256,6 +259,32 @@ export function findProtoPollution(code) {
 }
 
 // ---------------------------------------------------------------------------
+// LAZ011: deprecated Buffer constructor, LAZ012: dynamic eval
+// ---------------------------------------------------------------------------
+/** LAZ011: every `new Buffer(...)` call (comments and string contents ignored). Returns `{ line }`. */
+export function findDeprecatedBuffer(code) {
+  const s = blank(code, false);
+  return [...s.matchAll(/(?<![\w$.])new\s+Buffer\s*\(/g)].map((m) => ({ line: lineAt(s, m.index) }));
+}
+/** LAZ012: `eval(...)`, `new Function(...)` and `Function(...)` calls, not member calls such as `x.eval(`. Returns `{ line, call }`. */
+export function findDynamicEval(code) {
+  const s = blank(code, false);
+  const out = [];
+  for (const m of s.matchAll(/(?<![\w$.])(?<!function\s+)(?:(eval)|(?:new\s+)?(Function))\s*\(/g)) out.push({ line: lineAt(s, m.index), call: `${m[1] ?? m[2]}(...)` });
+  return out;
+}
+/** The Crew Memory flags the gate reads. Both default to on. */
+export const GATE_MEMORY_DEFAULTS = Object.freeze({ blockDeprecatedBufferCtor: true, blockDynamicEval: true });
+/**
+ * Reads the gate flags from a Crew Memory object. Only an explicit `false` turns a flag off, so a typo or a wrong type keeps the
+ * stricter default. Anything that is not an object throws (the hook then fails closed).
+ */
+export function readGateMemory(raw) {
+  if (raw === undefined || raw === null) return { ...GATE_MEMORY_DEFAULTS };
+  if (!isRecord(raw)) throw new Error("Crew Memory must be a JSON object");
+  return { blockDeprecatedBufferCtor: raw["blockDeprecatedBufferCtor"] !== false, blockDynamicEval: raw["blockDynamicEval"] !== false };
+}
+// ---------------------------------------------------------------------------
 // The PreToolUse event
 // ---------------------------------------------------------------------------
 function firstString(obj, keys) {
@@ -285,7 +314,7 @@ const verifiedFlag = (v) => v === true || (typeof v === "string" && /^verified$/
 /**
  * Decides one PreToolUse event. Returns `{ allow, exitCode, reasons, findings, tool, scanned, exportsBundle }`.
  * `allow` is true only when nothing blocked it; every unexpected shape blocks (fail closed).
- * `opts.event` is KIROCREW_HOOK_EVENT and `opts.context` is KIROCREW_HOOK_CONTEXT.
+ * `opts.event` is KIROCREW_HOOK_EVENT and `opts.context` is KIROCREW_HOOK_CONTEXT. `opts.memory` holds the Crew Memory flags (see readGateMemory).
  */
 export function evaluateGate(event, opts = {}) {
   const base = { allow: false, exitCode: 2, reasons: [], findings: [], tool: "", scanned: false, exportsBundle: false };
@@ -306,6 +335,12 @@ export function evaluateGate(event, opts = {}) {
   const snippets = [];
   snippets.truncated = false;
   collectCode(input, 0, snippets, { left: MAX_SCAN_CHARS });
+  let memory;
+  try {
+    memory = readGateMemory(opts.memory);
+  } catch (err) {
+    return block([`invalid Crew Memory: ${err instanceof Error ? err.message : "unreadable"}`]);
+  }
   const reasons = [];
   const findings = [];
   if (snippets.truncated) reasons.push(`code payload larger than ${MAX_SCAN_CHARS} characters could not be scanned`);
@@ -319,6 +354,16 @@ export function evaluateGate(event, opts = {}) {
     if (pollution.length > 0) {
       findings.push(...pollution.map((p) => ({ rule: "LAZ009", line: p.line, message: p.message })));
       reasons.push(`LAZ009 prototype-pollution risk at line ${pollution[0]?.line}: ${pollution[0]?.message}`);
+    }
+    const buffers = memory.blockDeprecatedBufferCtor ? findDeprecatedBuffer(code) : [];
+    if (buffers.length > 0) {
+      findings.push(...buffers.map((b) => ({ rule: "LAZ011", line: b.line, message: "deprecated new Buffer(...) constructor (DEP0005)" })));
+      reasons.push(`LAZ011 deprecated new Buffer(...) at line ${buffers[0]?.line}: use Buffer.alloc(size) or Buffer.from(data)`);
+    }
+    const evals = memory.blockDynamicEval ? findDynamicEval(code) : [];
+    if (evals.length > 0) {
+      findings.push(...evals.map((e) => ({ rule: "LAZ012", line: e.line, message: `dynamic code injection hazard (${e.call})` })));
+      reasons.push(`LAZ012 dynamic ${evals[0]?.call} at line ${evals[0]?.line}: replace it with a parser or a lookup table`);
     }
   }
   if (exportsBundle) {

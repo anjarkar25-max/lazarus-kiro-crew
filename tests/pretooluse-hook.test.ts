@@ -25,7 +25,7 @@ function runHook(stdin: string, env: Record<string, string> = {}): Run {
     input: stdin,
     encoding: "utf8",
     timeout: 30_000,
-    env: { ...process.env, KIROCREW_HOOK_EVENT: "PreToolUse", KIROCREW_HOOK_CONTEXT: "", ...env },
+    env: { ...process.env, KIROCREW_HOOK_EVENT: "PreToolUse", KIROCREW_HOOK_CONTEXT: "", LAZARUS_CREW_MEMORY: "", ...env },
   });
   return { status: r.status, stdout: r.stdout, stderr: r.stderr };
 }
@@ -145,9 +145,9 @@ describe("hooks/gate-policy.mjs detectors", () => {
   });
 });
 
-describe("the 7 specimens through the hook policy", () => {
-  it("blocks exactly the LAZ008 and LAZ009 specimens before resurrection", () => {
-    expect(SPECIMENS).toHaveLength(7);
+describe("the 9 specimens through the hook policy", () => {
+  it("blocks exactly the LAZ008, LAZ009 and LAZ011 specimens before resurrection", () => {
+    expect(SPECIMENS).toHaveLength(9);
     const rules = Object.fromEntries(
       SPECIMENS.map((s) => [s.id, evaluateGate({ tool_name: "fs_write", tool_input: { path: "legacy.cjs", content: s.code } }).findings.map((f) => f.rule)])
     );
@@ -159,6 +159,8 @@ describe("the 7 specimens through the hook policy", () => {
       legacyPromiseChain: [],
       legacyLeakyMutator: ["LAZ008"],
       legacyUnsafeMerge: ["LAZ009"],
+      legacyFrankensteinEngine: ["LAZ008", "LAZ009"],
+      legacyBufferPacket: ["LAZ011", "LAZ011"],
     });
     for (const s of SPECIMENS) expect(() => parse(s.code, { ecmaVersion: "latest", sourceType: "script" }), s.id).not.toThrow();
   });

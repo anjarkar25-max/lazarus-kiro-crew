@@ -58,4 +58,20 @@ export const SPECIMENS: ReadonlyArray<Specimen & { readonly id: string; readonly
     schema: { target: "json", source: "json" },
     note: "ES5 prototype-pollution trap (LAZ009): the key-copy loop writes __proto__ and constructor onto its target, so a JSON.parse payload reaches Object.prototype. Lazarus adds the proto-pollution-guard (skip inherited keys and those three names) and proves Object.is parity.",
   },
+  {
+    id: "legacyFrankensteinEngine",
+    label: "legacyFrankensteinEngine",
+    name: "legacyFrankensteinEngine",
+    code: "// ES5 pricing ledger: hoisted vars, 32-bit truncation, a leaked accumulator, an unguarded metadata copy\n/**\n * Prices one ledger line and folds a metadata record into the receipt.\n * @param {number} qty units sold (negative for a refund)\n * @param {number} rate unit price in cents\n * @param {string|number} tag customer tag or discount code\n * @param {Object} meta extra metadata copied onto the receipt\n * @returns {number} the receipt total in cents, truncated to 32 bits\n */\nfunction legacyFrankensteinEngine(qty, rate, tag, meta) {\n  ledgerTotal = 0;\n  var bonus = 0;\n  if (typeof tag === \"string\") {\n    try {\n      bonus = JSON.parse(tag) | 0;\n    } catch (e) {\n      bonus = tag.length;\n    }\n  } else if (typeof tag === \"number\") {\n    bonus = tag > 0 ? 3 : 4;\n  } else {\n    bonus = 5;\n  }\n  var copy = {};\n  var keys = 0;\n  if (typeof meta === \"object\" && meta !== null) {\n    for (var key in meta) {\n      copy[key] = meta[key];\n      keys = keys + 1;\n    }\n  }\n  var step = 0;\n  for (var i = 0; i < 3; i++) {\n    step = (qty * rate + bonus * (i + keys)) | 0;\n    ledgerTotal = (ledgerTotal + step) | 0;\n  }\n  var tier;\n  switch (step % 3) {\n    case 0:\n      tier = 1;\n      break;\n    case 1:\n      tier = 2;\n      break;\n    default:\n      tier = 3;\n  }\n  var total = (ledgerTotal * tier + keys + i) | 0;\n  return qty < 0 ? 0 - total : total;\n}\n\nmodule.exports = legacyFrankensteinEngine;",
+    schema: { qty: "integer", rate: "integer", tag: "json", meta: "json" },
+    note: "V21 Frankenstein Boss Fight: one pricing ledger with every single-file pillar at once. The | 0 truncation rule is rolled back (the 32-bit wrap-around is real), the leaked accumulator (LAZ008) gets a let declaration, the unguarded for..in metadata copy (LAZ009) gets the proto-pollution-guard, and the JSDoc tags and typeof guards feed the Type Alchemist V2. Expect Branches Proven and Types Inferred badges.",
+  },
+  {
+    id: "legacyBufferPacket",
+    label: "legacyBufferPacket",
+    name: "legacyBufferPacket",
+    code: "// ES5 binary packet encoder (Node.js 0.10 era): [type][length hi][length lo][payload...][checksum]\n/**\n * Encodes one message as a hex packet followed by its 32-bit checksum.\n * @param {number} type message type (only the low byte is sent)\n * @param {string} text payload, sent as UTF-8\n * @param {number} seed checksum seed\n * @returns {string} the packet as hex, a colon and the unsigned 32-bit checksum\n */\nfunction legacyBufferPacket(type, text, seed) {\n  var payload = new Buffer(text, \"utf8\");\n  var packet = new Buffer(payload.length + 4);\n  var sum = seed | 0;\n  packet[0] = type & 0xff;\n  packet[1] = (payload.length >> 8) & 0xff;\n  packet[2] = payload.length & 0xff;\n  for (var i = 0; i < payload.length; i++) {\n    packet[3 + i] = payload[i];\n    sum = ((sum << 5) - sum + payload[i]) | 0;\n  }\n  packet[packet.length - 1] = (sum + text.length) & 0xff;\n  return packet.toString(\"hex\") + \":\" + (sum >>> 0);\n}\n\nmodule.exports = legacyBufferPacket;",
+    schema: { type: "integer", text: "string", seed: "integer" },
+    note: "V22 Buffer CVE Exorcist (LAZ011): new Buffer(size) hands out uninitialized memory and new Buffer(text) guesses its argument type (DEP0005). Lazarus rewrites them to Buffer.alloc and Buffer.from and proves Object.is parity of the hex packet and its 32-bit checksum. Crew Memory blocks the legacy code at the PreToolUse hook.",
+  },
 ];

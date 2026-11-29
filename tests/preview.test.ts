@@ -5,7 +5,8 @@ import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { simulateHookGate } from "../ui/src/hook-gate.js";
-import { appendLedger, auditSarif, buildLedgerEntry, compareNaive, evaluatePolicy, handoffOf, ledgerJson, perfParity, readLedger, testTamper, verifyCertificate, verifyLedger, verifySpecimen, type CrewPolicy, type LedgerEntry } from "../ui/src/lazarus-client.js";
+import { DEFAULT_MEMORY, evaluateWithMemory, setFlag } from "../ui/src/memory.js";
+import { appendLedger, auditSarif, branchesProvenText, buildLedgerEntry, compareNaive, evaluatePolicy, handoffOf, ledgerJson, perfParity, readLedger, testTamper, typesInferredText, verifyCertificate, verifyLedger, verifySpecimen, type CrewPolicy, type LedgerEntry } from "../ui/src/lazarus-client.js";
 import { SPECIMENS } from "../ui/src/specimens.js";
 
 // The local browser preview (`npm run preview`) is dev-only: these tests pin that it works and that it never leaks into the
@@ -60,7 +61,10 @@ function fakeStudio(): Promise<{ server: http.Server; origin: string; hits: stri
           const asked = (JSON.parse(body || "{}") as { name?: string }).name;
           const leaky = { ...RESULT, name: "legacyLeakyMutator", modernCode: "let total = 0;", purityProof: { globalLeaksDetected: ["total"], globalLeaksEliminated: true, prototypeSafe: true, inputMutationParity: true, legacyMutatesInput: true, legacyLeakedGlobals: ["total"], samples: 6, proven: true, details: [] } };
           const merged = { ...RESULT, name: "legacyUnsafeMerge", modernCode: MERGED_CODE, purityProof: { globalLeaksDetected: [], globalLeaksEliminated: true, prototypeSafe: true, inputMutationParity: true, legacyMutatesInput: true, legacyLeakedGlobals: [], samples: 6, proven: true, details: [] } };
-          res.write(`data: ${JSON.stringify({ kind: "result", result: asked === "legacyLeakyMutator" ? leaky : asked === "legacyUnsafeMerge" ? merged : RESULT })}\n\n`);
+          const boss = { ...RESULT, name: "legacyFrankensteinEngine", modernCode: "let ledgerTotal = 0;\nconst step = (a * b) | 0;", attempts: 2, branchCoverage: { totalBranches: 12, hitBranches: 10, percentage: 83.3, coveredLines: [], uncoveredLines: [], branches: [] }, typeInference: { inferredAnnotations: 6, jsdocTagsUsed: 4, typeofGuardsUsed: 3, anyCount: 0 }, purityProof: { globalLeaksDetected: ["ledgerTotal"], globalLeaksEliminated: true, prototypeSafe: true, inputMutationParity: true, legacyMutatesInput: false, legacyLeakedGlobals: ["ledgerTotal"], samples: 6, proven: true, details: [] } };
+          const packet = { ...RESULT, name: "legacyBufferPacket", modernCode: "const payload = Buffer.from(text, \"utf8\");\nconst packet = Buffer.alloc(payload.length + 4);\nconst sum = (seed | 0) >>> 0;", branchCoverage: { totalBranches: 2, hitBranches: 1, percentage: 50, coveredLines: [], uncoveredLines: [], branches: [] }, typeInference: { inferredAnnotations: 4, jsdocTagsUsed: 3, typeofGuardsUsed: 0, anyCount: 0 } };
+          const answer = asked === "legacyLeakyMutator" ? leaky : asked === "legacyUnsafeMerge" ? merged : asked === "legacyFrankensteinEngine" ? boss : asked === "legacyBufferPacket" ? packet : RESULT;
+          res.write(`data: ${JSON.stringify({ kind: "result", result: answer })}\n\n`);
           res.end();
         }, 120);
         return;
@@ -271,7 +275,7 @@ describe("preview harness: live server (Vite dev server + proxy) against a fake 
   });
   it("drives the V20 flow through the preview origin: seventh specimen, Ed25519 check, then Test PreToolUse Hook before (exit 2, LAZ009) and after (exit 0)", async () => {
     const spec = SPECIMENS[6];
-    expect(SPECIMENS).toHaveLength(7);
+    expect(SPECIMENS).toHaveLength(9);
     expect(spec?.id).toBe("legacyUnsafeMerge");
     const report = await verifySpecimen(app.url, { name: spec?.name ?? "", code: spec?.code ?? "", ...(spec?.schema !== undefined ? { schema: spec.schema } : {}) });
     expect(report).toMatchObject({ success: true, name: "legacyUnsafeMerge", purity: { proven: true } });
@@ -287,6 +291,38 @@ describe("preview harness: live server (Vite dev server + proxy) against a fake 
     const tampered = await verifyCertificate(app.url, { signature: report.certificate ?? { payload: {}, signatureB64: "x", publicKeyPem: "x", keyId: "x" }, resurrectedCode: report.modernCode + " " });
     expect(tampered.valid).toBe(false);
     expect(simulateHookGate({ legacyCode: spec?.code ?? "", report, cert: { state: "ok", value: tampered }, policy }).after.line).toBe("exit 2 \u00b7 BLOCKED: unverified: Ed25519 certificate not verified");
+  });
+  it("drives the V22 flow through the preview origin: V21 badges, Crew Memory in the Policy Gate, and LAZ011 in the PreToolUse tester", async () => {
+    const [boss, packet] = [SPECIMENS[7], SPECIMENS[8]];
+    expect([boss?.id, packet?.id]).toEqual(["legacyFrankensteinEngine", "legacyBufferPacket"]);
+    const bossReport = await verifySpecimen(app.url, { name: boss?.name ?? "", code: boss?.code ?? "", ...(boss?.schema !== undefined ? { schema: boss.schema } : {}) });
+    expect(bossReport).toMatchObject({ success: true, branchCoverage: { hit: 10, total: 12, percentage: 83.3 }, typeInference: { inferredAnnotations: 6, anyCount: 0, jsdocTagsUsed: 4, typeofGuardsUsed: 3 } });
+    expect(branchesProvenText(bossReport.branchCoverage)).toBe("Branches Proven: 10/12 (83.3%)");
+    expect(typesInferredText(bossReport.typeInference)).toBe("Types Inferred: 6 strict (0 any)");
+    const policy: CrewPolicy = { requireFullMutantKill: false, blockOnGlobalLeaks: true, readOnlyNightlyAudit: false };
+    const plain: CrewPolicy = { requireFullMutantKill: false, blockOnGlobalLeaks: false, readOnlyNightlyAudit: false };
+    // 83.3% clears the default 80% minimum and the | 0 survived; raising the minimum to 90% blocks it.
+    expect(evaluateWithMemory(policy, DEFAULT_MEMORY, { report: bossReport, legacyCode: boss?.code ?? "" }).label).toBe("Policy Gate: PASS");
+    const strict = evaluateWithMemory(policy, { ...DEFAULT_MEMORY, minBranchCoveragePct: 90 }, { report: bossReport, legacyCode: boss?.code ?? "" });
+    expect(strict.label).toBe("Policy Gate: BLOCKED (branch coverage 10/12 (83.3%) is below the Crew Memory minimum of 90%)");
+    const packetReport = await verifySpecimen(app.url, { name: packet?.name ?? "", code: packet?.code ?? "", ...(packet?.schema !== undefined ? { schema: packet.schema } : {}) });
+    expect(packetReport).toMatchObject({ success: true, name: "legacyBufferPacket", branchCoverage: { hit: 1, total: 2, percentage: 50 } });
+    expect(packetReport.modernCode).not.toContain("new Buffer");
+    // 1/2 branches is 50%, below the default 80%: the gate names the number.
+    expect(evaluateWithMemory(plain, DEFAULT_MEMORY, { report: packetReport, legacyCode: packet?.code ?? "" }).label).toBe("Policy Gate: BLOCKED (branch coverage 1/2 (50%) is below the Crew Memory minimum of 80%)");
+    expect(evaluateWithMemory(plain, { ...DEFAULT_MEMORY, minBranchCoveragePct: 50 }, { report: packetReport, legacyCode: packet?.code ?? "" }).label).toBe("Policy Gate: PASS");
+    // The legacy packet code is blocked by LAZ011 at the hook until the flag is turned off.
+    const verified = { state: "ok" as const, value: { valid: true, reason: "verified", expectedDigest: "e", actualDigest: "e", keyId: "k1" } };
+    const input = { legacyCode: packet?.code ?? "", report: packetReport, cert: verified, policy: plain };
+    expect(simulateHookGate({ ...input, memory: DEFAULT_MEMORY }).before.line).toMatch(/^exit 2 \u00b7 BLOCKED: LAZ011 deprecated new Buffer\(\.\.\.\) at line 10/);
+    expect(simulateHookGate({ ...input, memory: setFlag(DEFAULT_MEMORY, "blockDeprecatedBufferCtor", false) }).before.line).not.toContain("LAZ011");
+  });
+  it("serves the dashboard with the Crew Memory card and the V21 badges, and the Vite dev server resolves memory.ts", async () => {
+    const appModule = await get("/src/App.tsx");
+    for (const s of ["Crew Memory (Cross-Session Rules)", "MemoryPanel", "v21-badges", "evaluateWithMemory"]) expect(appModule.text, s).toContain(s);
+    const memory = await get("/src/memory.ts");
+    expect(memory.status).toBe(200);
+    expect(memory.text).toContain("evaluateWithMemory");
   });
   it("serves the dashboard with the Test PreToolUse Hook control, and the Vite dev server resolves the shared hook policy module", async () => {
     const appModule = await get("/src/App.tsx");

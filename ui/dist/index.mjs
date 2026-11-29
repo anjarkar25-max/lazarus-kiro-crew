@@ -74,12 +74,12 @@ async function readJson(response, what) {
     );
   }
   if (!response.ok) {
-    const message = isRecord$2(data) && typeof data["error"] === "string" ? data["error"] : "no error message";
+    const message = isRecord$3(data) && typeof data["error"] === "string" ? data["error"] : "no error message";
     throw new StudioError("http", `${what}: HTTP ${response.status}: ${message}`, response.status);
   }
   return data;
 }
-const isRecord$2 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+const isRecord$3 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 async function postJson(base, path, body, ms, what, opts) {
   const fetchImpl = opts.fetch ?? defaultFetch;
   return withDeadline(ms, what, opts.signal, async (signal) => {
@@ -99,8 +99,8 @@ async function checkStudio(rawUrl, opts = {}) {
   const started = Date.now();
   try {
     const data = await withDeadline(ms, "Health check", opts.signal, async (signal) => readJson(await fetchImpl(`${base}/health`, { signal }), "Health check"));
-    const service = isRecord$2(data) && typeof data["service"] === "string" ? data["service"] : "lazarus";
-    if (!isRecord$2(data) || data["status"] !== "ok") return { state: "offline", error: "Health check: unexpected answer from /health" };
+    const service = isRecord$3(data) && typeof data["service"] === "string" ? data["service"] : "lazarus";
+    if (!isRecord$3(data) || data["status"] !== "ok") return { state: "offline", error: "Health check: unexpected answer from /health" };
     return { state: "online", service, ms: Date.now() - started };
   } catch (err) {
     if (!(err instanceof StudioError) || err.kind !== "network") return { state: "offline", error: err instanceof Error ? err.message : String(err) };
@@ -112,19 +112,39 @@ async function checkStudio(rawUrl, opts = {}) {
     return { state: "offline", error: err instanceof Error ? err.message : String(err) };
   }
 }
+const count = (v) => typeof v === "number" && Number.isInteger(v) && v >= 0;
+function readBranchCoverage(v) {
+  if (!isRecord$3(v)) return void 0;
+  const hit = v["hitBranches"] ?? v["hit"];
+  const total = v["totalBranches"] ?? v["total"];
+  if (!count(hit) || !count(total) || hit > total) return void 0;
+  return { hit, total, percentage: total === 0 ? 100 : Math.round(hit / total * 1e3) / 10 };
+}
+function readTypeInference(v) {
+  if (!isRecord$3(v)) return void 0;
+  const { inferredAnnotations, anyCount } = v;
+  if (!count(inferredAnnotations) || !count(anyCount)) return void 0;
+  return { inferredAnnotations, anyCount, jsdocTagsUsed: count(v["jsdocTagsUsed"]) ? v["jsdocTagsUsed"] : 0, typeofGuardsUsed: count(v["typeofGuardsUsed"]) ? v["typeofGuardsUsed"] : 0 };
+}
+function branchesProvenText(c) {
+  return c === void 0 ? "Branches Proven: n/a" : `Branches Proven: ${c.hit}/${c.total} (${c.percentage}%)`;
+}
+function typesInferredText(t) {
+  return t === void 0 ? "Types Inferred: n/a" : `Types Inferred: ${t.inferredAnnotations} strict (${t.anyCount} any)`;
+}
 function readRules(v) {
   if (!Array.isArray(v)) return void 0;
   const applied = [];
   const rolledBack = [];
   for (const e of v) {
-    if (!isRecord$2(e) || typeof e["rule"] !== "string") continue;
+    if (!isRecord$3(e) || typeof e["rule"] !== "string") continue;
     if (e["status"] === "applied" && !applied.includes(e["rule"])) applied.push(e["rule"]);
     else if (e["status"] === "rolled-back" && !rolledBack.includes(e["rule"])) rolledBack.push(e["rule"]);
   }
   return { applied, rolledBack };
 }
 const KINDS = ["integer", "number", "string", "boolean", "json"];
-const isFlatSchema = (v) => isRecord$2(v) && Object.values(v).every((k) => typeof k === "string" && KINDS.includes(k));
+const isFlatSchema = (v) => isRecord$3(v) && Object.values(v).every((k) => typeof k === "string" && KINDS.includes(k));
 async function readResurrectStream(response, signal) {
   if (!response.ok) {
     await readJson(response, "Resurrection");
@@ -143,10 +163,10 @@ async function readResurrectStream(response, signal) {
     } catch {
       throw new StudioError("protocol", `Resurrection: malformed event (${data.slice(0, 80)})`);
     }
-    if (!isRecord$2(parsed)) throw new StudioError("protocol", "Resurrection: malformed event");
+    if (!isRecord$3(parsed)) throw new StudioError("protocol", "Resurrection: malformed event");
     if (parsed["kind"] === "error") throw new StudioError("http", `Resurrection failed on the Studio: ${typeof parsed["message"] === "string" ? parsed["message"] : "unknown error"}`);
     if (parsed["kind"] === "result") {
-      if (!isRecord$2(parsed["result"])) throw new StudioError("protocol", "Resurrection: the result frame has no result");
+      if (!isRecord$3(parsed["result"])) throw new StudioError("protocol", "Resurrection: the result frame has no result");
       return parsed["result"];
     }
     return void 0;
@@ -170,7 +190,7 @@ async function readResurrectStream(response, signal) {
   throw new StudioError("protocol", "Resurrection: the stream ended without a result.");
 }
 function summarizeTypecheck(v) {
-  if (!isRecord$2(v) || typeof v["errorCount"] !== "number") return void 0;
+  if (!isRecord$3(v) || typeof v["errorCount"] !== "number") return void 0;
   return { passed: v["passed"] === true || v["errorCount"] === 0, errorCount: v["errorCount"], filesChecked: typeof v["filesChecked"] === "number" ? v["filesChecked"] : 0 };
 }
 async function verifySpecimen(rawUrl, specimen, opts = {}) {
@@ -180,10 +200,10 @@ async function verifySpecimen(rawUrl, specimen, opts = {}) {
   if (code.length > MAX_SPECIMEN_CHARS) throw new StudioError("invalid-input", `The snippet is ${code.length} characters; the Studio accepts at most ${MAX_SPECIMEN_CHARS}.`);
   opts.onStep?.("scan");
   const scan = await postJson(base, "/api/scan", { legacyCode: code }, TIMEOUTS.scan, "Scan", opts);
-  if (!isRecord$2(scan)) throw new StudioError("protocol", "Scan: unexpected answer");
+  if (!isRecord$3(scan)) throw new StudioError("protocol", "Scan: unexpected answer");
   if (scan["parsed"] !== true) throw new StudioError("invalid-input", `The snippet does not parse: ${typeof scan["parseError"] === "string" ? scan["parseError"] : "syntax error"}`);
   const rawSchema = specimen.schema ?? scan["schema"];
-  const schema = isFlatSchema(rawSchema) ? rawSchema : isRecord$2(rawSchema) && Object.values(rawSchema).every(isFlatSchema) ? rawSchema : void 0;
+  const schema = isFlatSchema(rawSchema) ? rawSchema : isRecord$3(rawSchema) && Object.values(rawSchema).every(isFlatSchema) ? rawSchema : void 0;
   if (schema === void 0 || Object.keys(schema).length === 0) throw new StudioError("invalid-input", "Scan: Lazarus found no function or input to fuzz in this snippet.");
   const name = specimen.name.trim() !== "" ? specimen.name.trim() : typeof scan["functionName"] === "string" ? scan["functionName"] : "specimen";
   opts.onStep?.("resurrect");
@@ -197,15 +217,17 @@ async function verifySpecimen(rawUrl, specimen, opts = {}) {
     });
     return readResurrectStream(response, signal);
   });
-  const fuzz = isRecord$2(result["fuzzReport"]) ? result["fuzzReport"] : {};
-  const counterexample = isRecord$2(fuzz["counterexample"]) && typeof fuzz["counterexample"]["reason"] === "string" ? fuzz["counterexample"]["reason"] : void 0;
+  const fuzz = isRecord$3(result["fuzzReport"]) ? result["fuzzReport"] : {};
+  const counterexample = isRecord$3(fuzz["counterexample"]) && typeof fuzz["counterexample"]["reason"] === "string" ? fuzz["counterexample"]["reason"] : void 0;
   const success = result["success"] === true;
   const modernCode = typeof result["modernCode"] === "string" ? result["modernCode"] : "";
   const typecheck = summarizeTypecheck(result["typecheck"]);
-  const signature = isRecord$2(result["certificate"]) ? readSignature(result["certificate"]["signature"]) : void 0;
-  const asyncCallback = isRecord$2(result["asyncCallback"]);
+  const signature = isRecord$3(result["certificate"]) ? readSignature(result["certificate"]["signature"]) : void 0;
+  const asyncCallback = isRecord$3(result["asyncCallback"]);
   const rules = readRules(result["ruleBlame"]);
   const purity = readPurity(result["purityProof"]);
+  const branchCoverage = success ? readBranchCoverage(result["branchCoverage"]) : void 0;
+  const typeInference = success ? readTypeInference(result["typeInference"]) : void 0;
   let mutation;
   if (!success) {
     mutation = { ran: false, reason: "Parity was not proven, so there is no verified code to attack." };
@@ -219,7 +241,7 @@ async function verifySpecimen(rawUrl, specimen, opts = {}) {
     opts.onStep?.("audit");
     try {
       const audit = await postJson(base, "/api/mutation-audit", { legacyCode: code, modernCode, schema, seed: 1337 }, TIMEOUTS.audit, "Mutation audit", opts);
-      if (!isRecord$2(audit) || typeof audit["killed"] !== "number" || typeof audit["totalMutants"] !== "number") throw new StudioError("protocol", "Mutation audit: unexpected answer");
+      if (!isRecord$3(audit) || typeof audit["killed"] !== "number" || typeof audit["totalMutants"] !== "number") throw new StudioError("protocol", "Mutation audit: unexpected answer");
       mutation = {
         ran: true,
         killed: audit["killed"],
@@ -247,13 +269,15 @@ async function verifySpecimen(rawUrl, specimen, opts = {}) {
     ...signature !== void 0 ? { certificate: signature } : {},
     ...asyncCallback ? { asyncCallback: true } : {},
     ...rules !== void 0 ? { rules } : {},
-    ...purity !== void 0 ? { purity } : {}
+    ...purity !== void 0 ? { purity } : {},
+    ...branchCoverage !== void 0 ? { branchCoverage } : {},
+    ...typeInference !== void 0 ? { typeInference } : {}
   };
 }
 const str = (v, fallback = "") => typeof v === "string" ? v : fallback;
 function readRewrites(v) {
   if (!Array.isArray(v)) return [];
-  return v.flatMap((r) => isRecord$2(r) && typeof r["rule"] === "string" ? [{ rule: r["rule"], why: str(r["why"]), before: str(r["before"]), after: str(r["after"]) }] : []);
+  return v.flatMap((r) => isRecord$3(r) && typeof r["rule"] === "string" ? [{ rule: r["rule"], why: str(r["why"]), before: str(r["before"]), after: str(r["after"]) }] : []);
 }
 async function compareNaive(rawUrl, specimen, opts = {}) {
   const base = normalizeStudioUrl(rawUrl);
@@ -261,17 +285,17 @@ async function compareNaive(rawUrl, specimen, opts = {}) {
   if (specimen.code.length > MAX_SPECIMEN_CHARS) throw new StudioError("invalid-input", `The snippet is ${specimen.code.length} characters; the Studio accepts at most ${MAX_SPECIMEN_CHARS}.`);
   const body = { legacyCode: specimen.code, seed: 1337, ...specimen.schema !== void 0 ? { schema: specimen.schema } : {} };
   const data = await postJson(base, "/api/compare-naive", body, TIMEOUTS.naive, "Naive AI comparison", opts);
-  if (!isRecord$2(data) || typeof data["passed"] !== "boolean") throw new StudioError("protocol", "Naive AI comparison: unexpected answer");
+  if (!isRecord$3(data) || typeof data["passed"] !== "boolean") throw new StudioError("protocol", "Naive AI comparison: unexpected answer");
   const common = { naiveCode: str(data["naiveCode"]), rewrites: readRewrites(data["rewrites"]), totalRuns: typeof data["totalRuns"] === "number" ? data["totalRuns"] : 0 };
   const cx = data["counterexample"];
-  if (!data["passed"] && isRecord$2(cx)) {
+  if (!data["passed"] && isRecord$3(cx)) {
     return { trap: true, ...common, counterexample: { input: str(cx["input"], "unknown input"), legacyOutput: str(cx["legacyOutput"], "unknown"), naiveOutput: str(cx["naiveOutput"], "unknown"), reason: str(cx["reason"]) } };
   }
   if (!data["passed"]) throw new StudioError("protocol", "Naive AI comparison: the Studio reported a divergence without a counterexample");
   return { trap: false, ...common, note: str(data["note"], "The naive rewrite matched the legacy code over the fuzzed domain.") };
 }
 function readSignature(v) {
-  if (!isRecord$2(v) || !isRecord$2(v["payload"])) return void 0;
+  if (!isRecord$3(v) || !isRecord$3(v["payload"])) return void 0;
   const { signatureB64, publicKeyPem, keyId } = v;
   if (typeof signatureB64 !== "string" || signatureB64 === "" || typeof publicKeyPem !== "string" || publicKeyPem === "" || typeof keyId !== "string") return void 0;
   return { payload: v["payload"], signatureB64, publicKeyPem, keyId };
@@ -288,7 +312,7 @@ async function verifyCertificate(rawUrl, input, opts = {}) {
     ...input.legacyCode !== void 0 ? { legacyCode: input.legacyCode } : {}
   };
   const data = await postJson(base, "/api/verify-certificate", body, TIMEOUTS.certificate, "Certificate verification", opts);
-  if (!isRecord$2(data) || typeof data["valid"] !== "boolean") throw new StudioError("protocol", "Certificate verification: unexpected answer");
+  if (!isRecord$3(data) || typeof data["valid"] !== "boolean") throw new StudioError("protocol", "Certificate verification: unexpected answer");
   return {
     valid: data["valid"],
     reason: str(data["reason"]),
@@ -318,7 +342,7 @@ async function perfParity(rawUrl, input, opts = {}) {
   if (input.legacyCode.length > MAX_SPECIMEN_CHARS || input.modernCode.length > MAX_SPECIMEN_CHARS) throw new StudioError("invalid-input", `The code is longer than the ${MAX_SPECIMEN_CHARS} characters the Studio accepts.`);
   const body = { legacyCode: input.legacyCode, modernCode: input.modernCode, ...input.schema !== void 0 ? { schema: input.schema } : {} };
   const data = await postJson(base, "/api/perf-parity", body, TIMEOUTS.perf, "Performance Parity", opts);
-  if (!isRecord$2(data)) throw new StudioError("protocol", "Performance Parity: unexpected answer");
+  if (!isRecord$3(data)) throw new StudioError("protocol", "Performance Parity: unexpected answer");
   if (data["skipped"] === true) return { skipped: true, reason: str(data["reason"], "The Studio skipped the benchmark.") };
   if (!finite(data["ratio"]) || !finite(data["legacyMedianUs"]) || !finite(data["resurrectedMedianUs"]) || typeof data["verdict"] !== "string" || !PERF_VERDICTS.includes(data["verdict"])) {
     throw new StudioError("protocol", "Performance Parity: the answer has no ratio, medians or verdict");
@@ -343,7 +367,7 @@ const SEVERITIES = ["high", "medium", "info"];
 const LEVEL_SEVERITY = { error: "high", warning: "medium", note: "info" };
 const sev = (v, level) => typeof v === "string" && SEVERITIES.includes(v) ? v : LEVEL_SEVERITY[String(level)] ?? "info";
 function readFinding(v) {
-  if (!isRecord$2(v) || typeof v["ruleId"] !== "string" || !isRecord$2(v["snippet"])) return [];
+  if (!isRecord$3(v) || typeof v["ruleId"] !== "string" || !isRecord$3(v["snippet"])) return [];
   const lines = Array.isArray(v["snippet"]["lines"]) ? v["snippet"]["lines"].filter((l) => typeof l === "string") : [];
   return [{ ruleId: v["ruleId"], ruleName: str(v["ruleName"]), severity: sev(v["severity"], v["level"]), uri: str(v["uri"], "specimen.js"), line: finite(v["line"]) ? v["line"] : 1, message: str(v["message"]), fix: str(v["fix"]), snippet: { startLine: finite(v["snippet"]["startLine"]) ? v["snippet"]["startLine"] : 1, lines } }];
 }
@@ -363,17 +387,17 @@ async function auditSarif(rawUrl, source, opts = {}) {
     if (err instanceof StudioError && err.kind === "http" && err.status === 404 && !/example/i.test(err.message)) throw new StudioError("http", "SARIF audit: this Studio has no POST /api/audit-sarif (it needs Lazarus V16).", 404);
     throw err;
   }
-  if (!isRecord$2(data) || !isRecord$2(data["sarif"]) || !isRecord$2(data["summary"]) || !Array.isArray(data["findings"]) || !isRecord$2(data["source"])) throw new StudioError("protocol", "SARIF audit: unexpected answer");
+  if (!isRecord$3(data) || !isRecord$3(data["sarif"]) || !isRecord$3(data["summary"]) || !Array.isArray(data["findings"]) || !isRecord$3(data["source"])) throw new StudioError("protocol", "SARIF audit: unexpected answer");
   const summary = data["summary"];
-  const totals = isRecord$2(summary["totals"]) ? summary["totals"] : {};
-  const count = (k) => finite(totals[k]) ? totals[k] : 0;
+  const totals = isRecord$3(summary["totals"]) ? summary["totals"] : {};
+  const count2 = (k) => finite(totals[k]) ? totals[k] : 0;
   const findings = data["findings"].flatMap(readFinding);
-  const byRule = Array.isArray(summary["byRule"]) ? summary["byRule"].flatMap((r) => isRecord$2(r) && typeof r["id"] === "string" ? [{ id: r["id"], title: str(r["title"], str(r["name"])), severity: sev(void 0, r["level"]), count: finite(r["count"]) ? r["count"] : 0 }] : []) : [];
+  const byRule = Array.isArray(summary["byRule"]) ? summary["byRule"].flatMap((r) => isRecord$3(r) && typeof r["id"] === "string" ? [{ id: r["id"], title: str(r["title"], str(r["name"])), severity: sev(void 0, r["level"]), count: finite(r["count"]) ? r["count"] : 0 }] : []) : [];
   return {
     source: { kind: data["source"]["kind"] === "example" ? "example" : "code", name: str(data["source"]["name"], "specimen.js") },
     findings,
     byRule,
-    totals: { high: count("high"), medium: count("medium"), info: count("info") },
+    totals: { high: count2("high"), medium: count2("medium"), info: count2("info") },
     total: finite(summary["total"]) ? summary["total"] : findings.length,
     files: finite(summary["files"]) ? summary["files"] : 0,
     readiness: finite(summary["readiness"]) ? summary["readiness"] : 0,
@@ -471,13 +495,13 @@ function studioLabLink(rawUrl, specimen) {
   return hash.length > MAX_LINK_CHARS ? void 0 : `${base}/${hash}`;
 }
 function readPurity(v) {
-  if (!isRecord$2(v)) return void 0;
+  if (!isRecord$3(v)) return void 0;
   const leaks = v["globalLeaksDetected"];
   if (!Array.isArray(leaks) || !leaks.every((x) => typeof x === "string")) return void 0;
-  const flag = (k) => typeof v[k] === "boolean" ? v[k] : void 0;
-  const eliminated = flag("globalLeaksEliminated");
-  const prototypeSafe = flag("prototypeSafe");
-  const mutationParity = flag("inputMutationParity");
+  const flag2 = (k) => typeof v[k] === "boolean" ? v[k] : void 0;
+  const eliminated = flag2("globalLeaksEliminated");
+  const prototypeSafe = flag2("prototypeSafe");
+  const mutationParity = flag2("inputMutationParity");
   if (eliminated === void 0 || prototypeSafe === void 0 || mutationParity === void 0) return void 0;
   return {
     globalLeaksDetected: leaks,
@@ -503,7 +527,7 @@ function purityLine(p) {
 }
 const DEFAULT_POLICY = { requireFullMutantKill: false, blockOnGlobalLeaks: false, readOnlyNightlyAudit: false };
 function readPolicy(v) {
-  if (!isRecord$2(v)) return DEFAULT_POLICY;
+  if (!isRecord$3(v)) return DEFAULT_POLICY;
   return { requireFullMutantKill: v["requireFullMutantKill"] === true, blockOnGlobalLeaks: v["blockOnGlobalLeaks"] === true, readOnlyNightlyAudit: v["readOnlyNightlyAudit"] === true };
 }
 const NIGHTLY_AUDIT_PROMPT = "Run the nightly Lazarus legacy audit. Read the lazarus-crew app config (targetLegacyDir, lazarusStudioUrl). Scan every .js and .cjs file under targetLegacyDir (skip node_modules): list the files that still use var, x | 0 truncation, constructor + prototype pairs, arguments, loose == or require()/module.exports, and map the relative require('./...') graph. Flag files that require packages or Node built-ins, because they cannot run in the Lazarus sandbox. Do not modify any file and do not run legacy code on this machine. Post a short report: counts per pattern, the riskiest files first, and the next files to hand to lazarus-necromancer.";
@@ -562,7 +586,9 @@ function buildLedgerEntry(run) {
     keyId: keyId === "" ? null : keyId,
     signature,
     policyGate: run.gate.pass ? "PASS" : "BLOCKED",
-    policyDetail: run.gate.label
+    policyDetail: run.gate.label,
+    ...report.branchCoverage !== void 0 ? { branches: `${report.branchCoverage.hit}/${report.branchCoverage.total} (${report.branchCoverage.percentage}%)` } : {},
+    ...report.typeInference !== void 0 ? { types: `${report.typeInference.inferredAnnotations} strict (${report.typeInference.anyCount} any)` } : {}
   };
 }
 async function sha256Hex(text) {
@@ -571,7 +597,22 @@ async function sha256Hex(text) {
   const digest = new Uint8Array(await subtle.digest("SHA-256", new TextEncoder().encode(text)));
   return Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
 }
-const chainText = (e) => JSON.stringify([e.seq, e.timestamp, e.specimenId, e.parity, e.purity, e.mutantKill, e.perfRatio, e.sarifFindings, e.keyId, e.signature, e.policyGate, e.policyDetail, e.prevHash]);
+const chainText = (e) => JSON.stringify([
+  e.seq,
+  e.timestamp,
+  e.specimenId,
+  e.parity,
+  e.purity,
+  e.mutantKill,
+  e.perfRatio,
+  e.sarifFindings,
+  e.keyId,
+  e.signature,
+  e.policyGate,
+  e.policyDetail,
+  ...e.branches !== void 0 || e.types !== void 0 ? [e.branches ?? null, e.types ?? null] : [],
+  e.prevHash
+]);
 async function appendLedger(entries, fields) {
   const last = entries[entries.length - 1];
   const base = { ...fields, seq: (last?.seq ?? 0) + 1, prevHash: last?.hash ?? LEDGER_GENESIS };
@@ -593,11 +634,11 @@ function ledgerJson(entries, now = /* @__PURE__ */ new Date()) {
 }
 const SIGNATURE_STATUSES = ["VERIFIED", "TAMPER DETECTED", "UNSIGNED", "unavailable"];
 function readLedger(raw) {
-  const list = isRecord$2(raw) && Array.isArray(raw["entries"]) ? raw["entries"] : Array.isArray(raw) ? raw : [];
+  const list = isRecord$3(raw) && Array.isArray(raw["entries"]) ? raw["entries"] : Array.isArray(raw) ? raw : [];
   const out = [];
   for (const e of list) {
-    if (!isRecord$2(e)) continue;
-    const ok = finite(e["seq"]) && typeof e["timestamp"] === "string" && typeof e["specimenId"] === "string" && (e["parity"] === "PROVEN" || e["parity"] === "NOT PROVEN") && typeof e["purity"] === "string" && (e["mutantKill"] === null || typeof e["mutantKill"] === "string") && (e["perfRatio"] === null || finite(e["perfRatio"])) && (e["sarifFindings"] === null || finite(e["sarifFindings"])) && (e["keyId"] === null || typeof e["keyId"] === "string") && typeof e["signature"] === "string" && SIGNATURE_STATUSES.includes(e["signature"]) && (e["policyGate"] === "PASS" || e["policyGate"] === "BLOCKED") && typeof e["policyDetail"] === "string" && typeof e["prevHash"] === "string" && typeof e["hash"] === "string";
+    if (!isRecord$3(e)) continue;
+    const ok = finite(e["seq"]) && typeof e["timestamp"] === "string" && typeof e["specimenId"] === "string" && (e["parity"] === "PROVEN" || e["parity"] === "NOT PROVEN") && typeof e["purity"] === "string" && (e["mutantKill"] === null || typeof e["mutantKill"] === "string") && (e["perfRatio"] === null || finite(e["perfRatio"])) && (e["sarifFindings"] === null || finite(e["sarifFindings"])) && (e["keyId"] === null || typeof e["keyId"] === "string") && typeof e["signature"] === "string" && SIGNATURE_STATUSES.includes(e["signature"]) && (e["policyGate"] === "PASS" || e["policyGate"] === "BLOCKED") && typeof e["policyDetail"] === "string" && (e["branches"] === void 0 || typeof e["branches"] === "string") && (e["types"] === void 0 || typeof e["types"] === "string") && typeof e["prevHash"] === "string" && typeof e["hash"] === "string";
     if (ok) out.push(e);
   }
   return out.slice(-500);
@@ -614,7 +655,7 @@ const EXPORT_PATH$1 = /(^|[\\/])(resurrected\.(ts|mjs)|resurrection\.patch)$|\.z
 const NOT_LEAKS = /* @__PURE__ */ new Set(["module", "exports", "require", "globalThis", "window", "self", "global", "this", "arguments", "undefined", "NaN", "Infinity"]);
 const CONTROL_HEADS = /* @__PURE__ */ new Set(["if", "for", "while", "switch", "with", "return", "typeof", "catch"]);
 const ID = "[A-Za-z_$][\\w$]*";
-const isRecord$1 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+const isRecord$2 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 function blank(code, keepStrings) {
   let out = "";
   let i = 0;
@@ -816,6 +857,22 @@ function findProtoPollution(code) {
   for (const [re, text, message] of direct) for (const m of text.matchAll(re)) out.push({ line: lineAt(text, m.index), message });
   return out.sort((a, b) => a.line - b.line);
 }
+function findDeprecatedBuffer(code) {
+  const s = blank(code, false);
+  return [...s.matchAll(new RegExp("(?<![\\w$.])new\\s+Buffer\\s*\\(", "g"))].map((m) => ({ line: lineAt(s, m.index) }));
+}
+function findDynamicEval(code) {
+  const s = blank(code, false);
+  const out = [];
+  for (const m of s.matchAll(new RegExp("(?<![\\w$.])(?<!function\\s+)(?:(eval)|(?:new\\s+)?(Function))\\s*\\(", "g"))) out.push({ line: lineAt(s, m.index), call: `${m[1] ?? m[2]}(...)` });
+  return out;
+}
+const GATE_MEMORY_DEFAULTS = Object.freeze({ blockDeprecatedBufferCtor: true, blockDynamicEval: true });
+function readGateMemory(raw) {
+  if (raw === void 0 || raw === null) return { ...GATE_MEMORY_DEFAULTS };
+  if (!isRecord$2(raw)) throw new Error("Crew Memory must be a JSON object");
+  return { blockDeprecatedBufferCtor: raw["blockDeprecatedBufferCtor"] !== false, blockDynamicEval: raw["blockDynamicEval"] !== false };
+}
 function firstString(obj, keys) {
   for (const key of keys) if (typeof obj[key] === "string" && obj[key] !== "") return obj[key];
   return void 0;
@@ -824,7 +881,7 @@ function collectCode(value, depth, into, budget) {
   if (depth > MAX_DEPTH || budget.left <= 0) return;
   if (Array.isArray(value)) {
     for (const v of value) collectCode(v, depth + 1, into, budget);
-  } else if (isRecord$1(value)) {
+  } else if (isRecord$2(value)) {
     for (const [key, v] of Object.entries(value)) {
       if (typeof v === "string" && CODE_KEYS.includes(key)) {
         budget.left -= v.length;
@@ -843,11 +900,11 @@ function evaluateGate(event, opts = {}) {
   if (typeof opts.event === "string" && opts.event !== "" && !/^pretooluse$/i.test(opts.event)) {
     return { ...base, allow: true, exitCode: 0, tool: "", skipped: `event ${opts.event} is not PreToolUse` };
   }
-  if (!isRecord$1(event)) return block(["malformed event: expected a JSON object"]);
+  if (!isRecord$2(event)) return block(["malformed event: expected a JSON object"]);
   let tool = firstString(event, TOOL_KEYS);
   if (tool === void 0 && typeof opts.context === "string" && /^[\w.:-]{1,80}$/.test(opts.context)) tool = opts.context;
   if (tool === void 0) return block(["malformed event: no tool name (tool_name)"]);
-  const rawInput = INPUT_KEYS.map((k) => event[k]).find((v) => isRecord$1(v));
+  const rawInput = INPUT_KEYS.map((k) => event[k]).find((v) => isRecord$2(v));
   const input = rawInput ?? {};
   const target = firstString(input, PATH_KEYS) ?? "";
   const writes = WRITE_TOOL.test(tool);
@@ -856,6 +913,12 @@ function evaluateGate(event, opts = {}) {
   const snippets = [];
   snippets.truncated = false;
   collectCode(input, 0, snippets, { left: MAX_SCAN_CHARS });
+  let memory;
+  try {
+    memory = readGateMemory(opts.memory);
+  } catch (err) {
+    return block([`invalid Crew Memory: ${err instanceof Error ? err.message : "unreadable"}`]);
+  }
   const reasons = [];
   const findings = [];
   if (snippets.truncated) reasons.push(`code payload larger than ${MAX_SCAN_CHARS} characters could not be scanned`);
@@ -870,13 +933,23 @@ function evaluateGate(event, opts = {}) {
       findings.push(...pollution.map((p) => ({ rule: "LAZ009", line: p.line, message: p.message })));
       reasons.push(`LAZ009 prototype-pollution risk at line ${pollution[0]?.line}: ${pollution[0]?.message}`);
     }
+    const buffers = memory.blockDeprecatedBufferCtor ? findDeprecatedBuffer(code) : [];
+    if (buffers.length > 0) {
+      findings.push(...buffers.map((b) => ({ rule: "LAZ011", line: b.line, message: "deprecated new Buffer(...) constructor (DEP0005)" })));
+      reasons.push(`LAZ011 deprecated new Buffer(...) at line ${buffers[0]?.line}: use Buffer.alloc(size) or Buffer.from(data)`);
+    }
+    const evals = memory.blockDynamicEval ? findDynamicEval(code) : [];
+    if (evals.length > 0) {
+      findings.push(...evals.map((e) => ({ rule: "LAZ012", line: e.line, message: `dynamic code injection hazard (${e.call})` })));
+      reasons.push(`LAZ012 dynamic ${evals[0]?.call} at line ${evals[0]?.line}: replace it with a parser or a lookup table`);
+    }
   }
   if (exportsBundle) {
-    const lz = isRecord$1(input["lazarus"]) ? input["lazarus"] : isRecord$1(event["lazarus"]) ? event["lazarus"] : void 0;
+    const lz = isRecord$2(input["lazarus"]) ? input["lazarus"] : isRecord$2(event["lazarus"]) ? event["lazarus"] : void 0;
     if (lz === void 0) {
       reasons.push("PR bundle export without Lazarus verification flags (lazarus.parity, lazarus.purity, lazarus.ed25519)");
     } else {
-      const strict = isRecord$1(lz["policy"]) && lz["policy"]["blockOnGlobalLeaks"] === true;
+      const strict = isRecord$2(lz["policy"]) && lz["policy"]["blockOnGlobalLeaks"] === true;
       if (lz["parity"] !== true) reasons.push("unverified: exact Object.is parity not proven");
       if (lz["purity"] === true) ;
       else if (lz["purity"] === "n/a" && !strict) ;
@@ -913,9 +986,99 @@ function simulateHookGate(input) {
     tool_input: { path: EXPORT_PATH, content: code, ...lazarus !== void 0 ? { lazarus } : {} }
   });
   const flags = verificationFlags(input.report, input.cert, input.policy);
-  const before = evaluateGate(event(input.legacyCode), { event: "PreToolUse" });
-  const after = evaluateGate(event(input.report.modernCode, flags), { event: "PreToolUse" });
+  const before = evaluateGate(event(input.legacyCode), { event: "PreToolUse", memory: input.memory });
+  const after = evaluateGate(event(input.report.modernCode, flags), { event: "PreToolUse", memory: input.memory });
   return { before: side(before, void 0), after: side(after, flags) };
+}
+const MEMORY_LIMITS = { maxNotes: 20, maxNoteChars: 200 };
+const DEFAULT_MEMORY = { minBranchCoveragePct: 80, blockDeprecatedBufferCtor: true, blockDynamicEval: true, preserveBitwiseInt32Ops: true, notes: [] };
+const isRecord$1 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+const flag = (v, fallback) => typeof v === "boolean" ? v : fallback;
+const normalizeNote = (text) => text.replace(/\s+/g, " ").trim();
+const sameNote = (a, b) => a.toLowerCase() === b.toLowerCase();
+function parseThreshold(raw) {
+  const n = typeof raw === "number" ? raw : typeof raw === "string" && raw.trim() !== "" ? Number(raw) : Number.NaN;
+  return Number.isFinite(n) ? Math.round(n) : void 0;
+}
+function readMemory(v) {
+  if (!isRecord$1(v)) return DEFAULT_MEMORY;
+  const threshold = parseThreshold(v["minBranchCoveragePct"]);
+  const notes = [];
+  if (Array.isArray(v["notes"])) {
+    for (const raw of v["notes"]) {
+      if (typeof raw !== "string") continue;
+      const note = normalizeNote(raw);
+      if (note === "" || note.length > MEMORY_LIMITS.maxNoteChars || notes.some((n) => sameNote(n, note))) continue;
+      if (notes.length < MEMORY_LIMITS.maxNotes) notes.push(note);
+    }
+  }
+  return {
+    minBranchCoveragePct: threshold !== void 0 && threshold >= 0 && threshold <= 100 ? threshold : DEFAULT_MEMORY.minBranchCoveragePct,
+    blockDeprecatedBufferCtor: flag(v["blockDeprecatedBufferCtor"], DEFAULT_MEMORY.blockDeprecatedBufferCtor),
+    blockDynamicEval: flag(v["blockDynamicEval"], DEFAULT_MEMORY.blockDynamicEval),
+    preserveBitwiseInt32Ops: flag(v["preserveBitwiseInt32Ops"], DEFAULT_MEMORY.preserveBitwiseInt32Ops),
+    notes
+  };
+}
+function setThreshold(memory, raw) {
+  const n = parseThreshold(raw);
+  if (n === void 0) return { ok: false, error: "The minimum branch coverage must be a number from 0 to 100." };
+  if (n < 0 || n > 100) return { ok: false, error: `The minimum branch coverage must be from 0 to 100, not ${n}.` };
+  return { ok: true, memory: { ...memory, minBranchCoveragePct: n } };
+}
+function setFlag(memory, key, on) {
+  return { ...memory, [key]: on };
+}
+function checkNote(memory, text, skip) {
+  const note = normalizeNote(text);
+  if (note === "") return { error: "A rule note cannot be empty." };
+  if (note.length > MEMORY_LIMITS.maxNoteChars) return { error: `A rule note is at most ${MEMORY_LIMITS.maxNoteChars} characters (this one has ${note.length}).` };
+  if (memory.notes.some((n, i) => i !== skip && sameNote(n, note))) return { error: "That rule note already exists." };
+  return { note };
+}
+function addNote(memory, text) {
+  if (memory.notes.length >= MEMORY_LIMITS.maxNotes) return { ok: false, error: `Crew Memory holds at most ${MEMORY_LIMITS.maxNotes} rule notes.` };
+  const checked = checkNote(memory, text, -1);
+  return "error" in checked ? { ok: false, error: checked.error } : { ok: true, memory: { ...memory, notes: [...memory.notes, checked.note] } };
+}
+function editNote(memory, index, text) {
+  if (!Number.isInteger(index) || index < 0 || index >= memory.notes.length) return { ok: false, error: "That rule note does not exist." };
+  const checked = checkNote(memory, text, index);
+  return "error" in checked ? { ok: false, error: checked.error } : { ok: true, memory: { ...memory, notes: memory.notes.map((n, i) => i === index ? checked.note : n) } };
+}
+function deleteNote(memory, index) {
+  if (!Number.isInteger(index) || index < 0 || index >= memory.notes.length) return { ok: false, error: "That rule note does not exist." };
+  return { ok: true, memory: { ...memory, notes: memory.notes.filter((_, i) => i !== index) } };
+}
+function memoryHookEnv(memory) {
+  return JSON.stringify({ blockDeprecatedBufferCtor: memory.blockDeprecatedBufferCtor, blockDynamicEval: memory.blockDynamicEval });
+}
+function usesInt32Ops(code) {
+  return new RegExp("<<|>>|(?<![|&])[|&^](?![|&])|~").test(blank(code, false));
+}
+function evaluateWithMemory(policy, memory, run) {
+  const base = evaluatePolicy(policy, run);
+  const { report } = run;
+  if (!report.success) return base;
+  const reasons = [...base.reasons];
+  const notes = [...base.notes];
+  const cov = report.branchCoverage;
+  if (cov !== void 0) {
+    if (cov.hit * 100 < memory.minBranchCoveragePct * cov.total) {
+      reasons.push(`branch coverage ${cov.hit}/${cov.total} (${cov.percentage}%) is below the Crew Memory minimum of ${memory.minBranchCoveragePct}%`);
+    }
+  } else if (memory.minBranchCoveragePct > 0) {
+    notes.push("branch coverage: n/a (the Studio measured none for this specimen)");
+  }
+  if (memory.blockDeprecatedBufferCtor) {
+    const hit = findDeprecatedBuffer(report.modernCode)[0];
+    if (hit !== void 0) reasons.push(`LAZ011 new Buffer(...) is still in the resurrected code (line ${hit.line})`);
+  }
+  if (memory.preserveBitwiseInt32Ops && usesInt32Ops(run.legacyCode) && !usesInt32Ops(report.modernCode)) {
+    reasons.push("Crew Memory preserves bitwise int32 operations, but the resurrected code has none");
+  }
+  const pass = reasons.length === 0;
+  return { pass, reasons, notes, label: pass ? "Policy Gate: PASS" : `Policy Gate: BLOCKED (${reasons.join("; ")})` };
 }
 const SPECIMENS = [
   {
@@ -971,6 +1134,22 @@ const SPECIMENS = [
     code: '// ES5 deep merge: copies every key of source onto target and recurses into nested objects\nfunction legacyUnsafeMerge(target, source) {\n  if (Array.isArray(target) || Array.isArray(source)) {\n    return source;\n  }\n  for (var key in source) {\n    if (typeof source[key] === "object" && source[key] !== null) {\n      if (typeof target[key] !== "object" || target[key] === null) {\n        target[key] = {};\n      }\n      legacyUnsafeMerge(target[key], source[key]);\n    } else {\n      target[key] = source[key];\n    }\n  }\n  return target;\n}\n\nmodule.exports = legacyUnsafeMerge;',
     schema: { target: "json", source: "json" },
     note: "ES5 prototype-pollution trap (LAZ009): the key-copy loop writes __proto__ and constructor onto its target, so a JSON.parse payload reaches Object.prototype. Lazarus adds the proto-pollution-guard (skip inherited keys and those three names) and proves Object.is parity."
+  },
+  {
+    id: "legacyFrankensteinEngine",
+    label: "legacyFrankensteinEngine",
+    name: "legacyFrankensteinEngine",
+    code: '// ES5 pricing ledger: hoisted vars, 32-bit truncation, a leaked accumulator, an unguarded metadata copy\n/**\n * Prices one ledger line and folds a metadata record into the receipt.\n * @param {number} qty units sold (negative for a refund)\n * @param {number} rate unit price in cents\n * @param {string|number} tag customer tag or discount code\n * @param {Object} meta extra metadata copied onto the receipt\n * @returns {number} the receipt total in cents, truncated to 32 bits\n */\nfunction legacyFrankensteinEngine(qty, rate, tag, meta) {\n  ledgerTotal = 0;\n  var bonus = 0;\n  if (typeof tag === "string") {\n    try {\n      bonus = JSON.parse(tag) | 0;\n    } catch (e) {\n      bonus = tag.length;\n    }\n  } else if (typeof tag === "number") {\n    bonus = tag > 0 ? 3 : 4;\n  } else {\n    bonus = 5;\n  }\n  var copy = {};\n  var keys = 0;\n  if (typeof meta === "object" && meta !== null) {\n    for (var key in meta) {\n      copy[key] = meta[key];\n      keys = keys + 1;\n    }\n  }\n  var step = 0;\n  for (var i = 0; i < 3; i++) {\n    step = (qty * rate + bonus * (i + keys)) | 0;\n    ledgerTotal = (ledgerTotal + step) | 0;\n  }\n  var tier;\n  switch (step % 3) {\n    case 0:\n      tier = 1;\n      break;\n    case 1:\n      tier = 2;\n      break;\n    default:\n      tier = 3;\n  }\n  var total = (ledgerTotal * tier + keys + i) | 0;\n  return qty < 0 ? 0 - total : total;\n}\n\nmodule.exports = legacyFrankensteinEngine;',
+    schema: { qty: "integer", rate: "integer", tag: "json", meta: "json" },
+    note: "V21 Frankenstein Boss Fight: one pricing ledger with every single-file pillar at once. The | 0 truncation rule is rolled back (the 32-bit wrap-around is real), the leaked accumulator (LAZ008) gets a let declaration, the unguarded for..in metadata copy (LAZ009) gets the proto-pollution-guard, and the JSDoc tags and typeof guards feed the Type Alchemist V2. Expect Branches Proven and Types Inferred badges."
+  },
+  {
+    id: "legacyBufferPacket",
+    label: "legacyBufferPacket",
+    name: "legacyBufferPacket",
+    code: '// ES5 binary packet encoder (Node.js 0.10 era): [type][length hi][length lo][payload...][checksum]\n/**\n * Encodes one message as a hex packet followed by its 32-bit checksum.\n * @param {number} type message type (only the low byte is sent)\n * @param {string} text payload, sent as UTF-8\n * @param {number} seed checksum seed\n * @returns {string} the packet as hex, a colon and the unsigned 32-bit checksum\n */\nfunction legacyBufferPacket(type, text, seed) {\n  var payload = new Buffer(text, "utf8");\n  var packet = new Buffer(payload.length + 4);\n  var sum = seed | 0;\n  packet[0] = type & 0xff;\n  packet[1] = (payload.length >> 8) & 0xff;\n  packet[2] = payload.length & 0xff;\n  for (var i = 0; i < payload.length; i++) {\n    packet[3 + i] = payload[i];\n    sum = ((sum << 5) - sum + payload[i]) | 0;\n  }\n  packet[packet.length - 1] = (sum + text.length) & 0xff;\n  return packet.toString("hex") + ":" + (sum >>> 0);\n}\n\nmodule.exports = legacyBufferPacket;',
+    schema: { type: "integer", text: "string", seed: "integer" },
+    note: "V22 Buffer CVE Exorcist (LAZ011): new Buffer(size) hands out uninitialized memory and new Buffer(text) guesses its argument type (DEP0005). Lazarus rewrites them to Buffer.alloc and Buffer.from and proves Object.is parity of the hex packet and its 32-bit checksum. Crew Memory blocks the legacy code at the PreToolUse hook."
   }
 ];
 const APP = "lazarus-crew";
@@ -986,7 +1165,7 @@ const SKILLS = [
   { name: "resurrect-repo", triggers: "resurrect, legacy, commonjs, es5, modernize" },
   { name: "prove-parity-and-mutants", triggers: "parity, mutation, exorcist, fuzz, tsc" }
 ];
-const DEFAULT_CONFIG = { lazarusStudioUrl: DEFAULT_STUDIO_URL, targetLegacyDir: "./src", policy: DEFAULT_POLICY };
+const DEFAULT_CONFIG = { lazarusStudioUrl: DEFAULT_STUDIO_URL, targetLegacyDir: "./src", policy: DEFAULT_POLICY, memory: DEFAULT_MEMORY };
 const LEDGER_KEY = "lazarus-crew:audit-ledger:v1";
 function loadLedger() {
   try {
@@ -1011,7 +1190,8 @@ function readConfig(data) {
   return {
     lazarusStudioUrl: typeof src["lazarusStudioUrl"] === "string" && src["lazarusStudioUrl"] !== "" ? src["lazarusStudioUrl"] : DEFAULT_CONFIG.lazarusStudioUrl,
     targetLegacyDir: typeof src["targetLegacyDir"] === "string" && src["targetLegacyDir"] !== "" ? src["targetLegacyDir"] : DEFAULT_CONFIG.targetLegacyDir,
-    policy: readPolicy(src["policy"])
+    policy: readPolicy(src["policy"]),
+    memory: readMemory(src["memory"])
   };
 }
 function readCron(data) {
@@ -1055,6 +1235,7 @@ function LazarusCrewPage() {
   const [sarif, setSarif] = useState(IDLE);
   const [gate, setGate] = useState(null);
   const [policyNote, setPolicyNote] = useState("");
+  const [memoryNote, setMemoryNote] = useState("");
   const [hookTested, setHookTested] = useState(false);
   const [ledger, setLedger] = useState(loadLedger);
   const [ledgerNote, setLedgerNote] = useState("");
@@ -1065,6 +1246,8 @@ function LazarusCrewPage() {
   const sarifCodeRef = useRef(null);
   const policyRef = useRef(config.policy);
   policyRef.current = config.policy;
+  const memoryRef = useRef(config.memory);
+  memoryRef.current = config.memory;
   const nightlyRef = useRef(void 0);
   nightlyRef.current = cron.state === "ok" ? cron.value.message : void 0;
   useEffect(() => {
@@ -1134,7 +1317,7 @@ function LazarusCrewPage() {
       setConfigNote("targetLegacyDir must be a relative path inside the project (no .. segments).");
       return;
     }
-    const next = { lazarusStudioUrl: url, targetLegacyDir: dir, policy: config.policy };
+    const next = { lazarusStudioUrl: url, targetLegacyDir: dir, policy: config.policy, memory: config.memory };
     try {
       await persistConfig(next);
       setConfig(next);
@@ -1227,7 +1410,7 @@ function LazarusCrewPage() {
     }
   }
   async function finishRun(r, certFinal, perfFinal) {
-    const verdict = evaluatePolicy(policyRef.current, { report: r, nightlyPrompt: nightlyRef.current });
+    const verdict = evaluateWithMemory(policyRef.current, memoryRef.current, { report: r, legacyCode: code, nightlyPrompt: nightlyRef.current });
     setGate(verdict);
     const audit = sarifLatest.current;
     const sarifFindings = audit.state === "ok" && audit.value.source.kind === "code" && sarifCodeRef.current === code ? audit.value.total : null;
@@ -1254,6 +1437,25 @@ function LazarusCrewPage() {
     } catch (err) {
       setPolicyNote("Applied for this session only, could not save: " + errorText(err));
     }
+  }
+  async function saveMemory(memory) {
+    const next = { ...config, memory };
+    setConfig(next);
+    setDraft((d) => ({ ...d, memory }));
+    try {
+      await persistConfig(next);
+      setMemoryNote("Saved with the app settings.");
+    } catch (err) {
+      setMemoryNote("Applied for this session only, could not save: " + errorText(err));
+    }
+  }
+  function changeMemory(result) {
+    if (!result.ok) {
+      setMemoryNote(result.error);
+      return false;
+    }
+    void saveMemory(result.memory);
+    return true;
   }
   function exportLedger() {
     const url = URL.createObjectURL(new Blob([ledgerJson(ledgerRef.current)], { type: "application/json" }));
@@ -1424,8 +1626,23 @@ ${code}
           {
             hasReport: report !== null,
             certPending: cert.state === "idle" || cert.state === "running",
-            result: hookTested && report !== null ? simulateHookGate({ legacyCode: code, report, cert, policy: config.policy }) : null,
+            result: hookTested && report !== null ? simulateHookGate({ legacyCode: code, report, cert, policy: config.policy, memory: config.memory }) : null,
             onTest: () => setHookTested(true)
+          }
+        )
+      ] }),
+      /* @__PURE__ */ jsxs(Card, { className: "mb-6", children: [
+        /* @__PURE__ */ jsx(CardTitle, { children: "Crew Memory (Cross-Session Rules)" }),
+        /* @__PURE__ */ jsx(
+          MemoryPanel,
+          {
+            memory: config.memory,
+            note: memoryNote,
+            onThreshold: (raw) => changeMemory(setThreshold(config.memory, raw)),
+            onFlag: (key, on) => void saveMemory(setFlag(config.memory, key, on)),
+            onAdd: (text) => changeMemory(addNote(config.memory, text)),
+            onEdit: (index, text) => changeMemory(editNote(config.memory, index, text)),
+            onDelete: (index) => changeMemory(deleteNote(config.memory, index))
           }
         )
       ] }),
@@ -1489,6 +1706,7 @@ ${code}
     ] })
   ] });
 }
+const V21_NA = "The Studio sent no V21 metric for this run (async and multi-export specimens, or a Studio older than Lazarus V21).";
 const RED = { color: "#ef4444" };
 const GREEN = { color: "#10b981" };
 const DOT = "·";
@@ -1749,6 +1967,10 @@ function VerifyResult({
       /* @__PURE__ */ jsx(Badge, { children: m.ran ? `${m.killed}/${m.total} mutants killed (${m.killRatePercent}%)` : "mutation audit not run" }),
       /* @__PURE__ */ jsx(Badge, { children: tc === void 0 ? "tsc --strict: not reported" : `tsc --strict: ${tc.errorCount} error${tc.errorCount === 1 ? "" : "s"}` })
     ] }),
+    /* @__PURE__ */ jsxs("div", { className: "flex flex-wrap gap-2", "data-testid": "v21-badges", children: [
+      /* @__PURE__ */ jsx(Badge, { title: report.branchCoverage === void 0 ? V21_NA : "Every if/else arm, ternary arm, short-circuit operand, loop body, switch case and catch clause of the resurrected code, counted in the Studio sandbox during the fuzz run.", children: branchesProvenText(report.branchCoverage) }),
+      /* @__PURE__ */ jsx(Badge, { title: report.typeInference === void 0 ? V21_NA : `${report.typeInference.jsdocTagsUsed} JSDoc tag(s) and ${report.typeInference.typeofGuardsUsed} typeof guard(s) mined from the legacy code; ${report.typeInference.anyCount} explicit any.`, children: typesInferredText(report.typeInference) })
+    ] }),
     report.counterexample !== void 0 && /* @__PURE__ */ jsxs("p", { style: { color: "#ef4444" }, children: [
       "Counterexample: ",
       report.counterexample
@@ -1810,6 +2032,115 @@ function HookGateTester({ hasReport, certPending, result, onTest }) {
     ] })
   ] });
 }
+const MEMORY_FLAGS = [
+  { key: "blockDeprecatedBufferCtor", label: "Block new Buffer(...) (LAZ011)", hint: "Policy Gate blocks when the resurrected code still calls new Buffer(...); the PreToolUse hook blocks any write that contains it." },
+  { key: "blockDynamicEval", label: "Block eval(...) and new Function(...) (LAZ012)", hint: "The PreToolUse hook blocks any write that contains dynamic code evaluation." },
+  { key: "preserveBitwiseInt32Ops", label: "Preserve bitwise int32 operations", hint: "Policy Gate blocks when the legacy code uses | 0, >>>, << or & and the resurrected code has no bit operation left." }
+];
+function MemoryPanel({
+  memory,
+  note,
+  onThreshold,
+  onFlag,
+  onAdd,
+  onEdit,
+  onDelete
+}) {
+  const [threshold, setThresholdText] = useState(String(memory.minBranchCoveragePct));
+  const [draftNote, setDraftNote] = useState("");
+  const [editing, setEditing] = useState(null);
+  const [editText, setEditText] = useState("");
+  useEffect(() => setThresholdText(String(memory.minBranchCoveragePct)), [memory.minBranchCoveragePct]);
+  return /* @__PURE__ */ jsxs("div", { className: "text-sm space-y-2", "data-testid": "memory-panel", children: [
+    /* @__PURE__ */ jsx("p", { className: "text-xs text-muted", children: "Rules the whole team keeps across sessions. They feed the Policy Gate after every live verification and the PreToolUse hook. Saved with the app settings." }),
+    /* @__PURE__ */ jsxs("div", { className: "flex flex-wrap gap-2 items-center text-xs", children: [
+      /* @__PURE__ */ jsxs("label", { className: "flex items-center gap-2", children: [
+        /* @__PURE__ */ jsx("span", { className: "font-bold", children: "Minimum branch coverage (%)" }),
+        /* @__PURE__ */ jsx(
+          "input",
+          {
+            type: "number",
+            min: 0,
+            max: 100,
+            step: 1,
+            value: threshold,
+            onChange: (e) => setThresholdText(e.target.value),
+            "aria-label": "Minimum branch coverage percent",
+            className: "w-24 text-xs rounded-md border border-border bg-transparent p-2"
+          }
+        )
+      ] }),
+      /* @__PURE__ */ jsx(Btn, { onClick: () => onThreshold(threshold), disabled: threshold === String(memory.minBranchCoveragePct), children: "Apply" }),
+      /* @__PURE__ */ jsxs("span", { className: "text-muted", children: [
+        "Active: ",
+        memory.minBranchCoveragePct,
+        "% (minBranchCoveragePct)"
+      ] })
+    ] }),
+    MEMORY_FLAGS.map((f) => /* @__PURE__ */ jsxs("label", { className: "flex items-start gap-2 text-xs", title: f.hint, children: [
+      /* @__PURE__ */ jsx("input", { type: "checkbox", checked: memory[f.key], onChange: (e) => onFlag(f.key, e.target.checked), "aria-label": f.label }),
+      /* @__PURE__ */ jsxs("span", { children: [
+        /* @__PURE__ */ jsx("span", { className: "font-bold", children: f.label }),
+        /* @__PURE__ */ jsx("span", { className: "block text-muted", children: f.hint })
+      ] })
+    ] }, f.key)),
+    /* @__PURE__ */ jsxs("div", { className: "text-xs space-y-1", "data-testid": "memory-notes", children: [
+      /* @__PURE__ */ jsxs("span", { className: "font-bold", children: [
+        "Custom rule notes (",
+        memory.notes.length,
+        "/",
+        MEMORY_LIMITS.maxNotes,
+        ")"
+      ] }),
+      memory.notes.length === 0 && /* @__PURE__ */ jsx("p", { className: "text-muted", children: "No custom notes yet." }),
+      /* @__PURE__ */ jsx("ul", { className: "space-y-1", children: memory.notes.map((n, i) => /* @__PURE__ */ jsx("li", { className: "flex flex-wrap gap-2 items-center", "data-testid": "memory-note", children: editing === i ? /* @__PURE__ */ jsxs(Fragment, { children: [
+        /* @__PURE__ */ jsx(Input, { value: editText, onChange: (e) => setEditText(e.target.value), "aria-label": "Edit rule note", maxLength: MEMORY_LIMITS.maxNoteChars }),
+        /* @__PURE__ */ jsx(
+          Btn,
+          {
+            onClick: () => {
+              if (onEdit(i, editText)) setEditing(null);
+            },
+            children: "Save"
+          }
+        ),
+        /* @__PURE__ */ jsx(Btn, { onClick: () => setEditing(null), children: "Cancel" })
+      ] }) : /* @__PURE__ */ jsxs(Fragment, { children: [
+        /* @__PURE__ */ jsx("span", { className: "flex-1 min-w-0 break-all", children: n }),
+        /* @__PURE__ */ jsx(
+          Btn,
+          {
+            onClick: () => {
+              setEditing(i);
+              setEditText(n);
+            },
+            children: "Edit"
+          }
+        ),
+        /* @__PURE__ */ jsx(Btn, { onClick: () => onDelete(i), children: "Delete" })
+      ] }) }, n)) }),
+      /* @__PURE__ */ jsxs("div", { className: "flex flex-wrap gap-2 items-center", children: [
+        /* @__PURE__ */ jsx(Input, { value: draftNote, onChange: (e) => setDraftNote(e.target.value), placeholder: "Add a team rule, e.g. Never ship a rewrite without a counterexample", "aria-label": "New rule note", maxLength: MEMORY_LIMITS.maxNoteChars }),
+        /* @__PURE__ */ jsx(
+          Btn,
+          {
+            onClick: () => {
+              if (onAdd(draftNote)) setDraftNote("");
+            },
+            disabled: draftNote.trim() === "",
+            children: "Add rule"
+          }
+        )
+      ] })
+    ] }),
+    /* @__PURE__ */ jsx("p", { className: "text-xs text-muted", children: "PreToolUse hook: set this in the hook's environment to apply the LAZ011 and LAZ012 rules there." }),
+    /* @__PURE__ */ jsxs("code", { className: "block font-mono text-xs break-all rounded-md border border-border p-2", "data-testid": "memory-hook-env", children: [
+      "LAZARUS_CREW_MEMORY=",
+      memoryHookEnv(memory)
+    ] }),
+    note !== "" && /* @__PURE__ */ jsx("p", { className: "text-xs text-muted", children: note })
+  ] });
+}
 function PolicyBadge({ gate }) {
   return /* @__PURE__ */ jsx("div", { className: "flex flex-wrap gap-2 items-center mt-3", "data-testid": "policy-gate", "data-pass": gate.pass ? "true" : "false", children: /* @__PURE__ */ jsx(Badge, { title: gate.notes.join("; "), children: gate.label }) });
 }
@@ -1853,7 +2184,7 @@ function LedgerPanel({ entries, intact, note, onExport, onClear }) {
       note !== "" && /* @__PURE__ */ jsx("span", { className: "text-xs text-muted", children: note })
     ] }),
     entries.length > 0 && /* @__PURE__ */ jsx("div", { className: "overflow-x-auto", children: /* @__PURE__ */ jsxs("table", { className: "w-full text-xs text-left", children: [
-      /* @__PURE__ */ jsx("thead", { children: /* @__PURE__ */ jsx("tr", { className: "text-muted", children: ["#", "Time", "Specimen", "Parity", "Purity", "Mutants", "Perf", "SARIF", "Ed25519", "Policy Gate"].map((h) => /* @__PURE__ */ jsx("th", { className: "pr-3 py-1 whitespace-nowrap", children: h }, h)) }) }),
+      /* @__PURE__ */ jsx("thead", { children: /* @__PURE__ */ jsx("tr", { className: "text-muted", children: ["#", "Time", "Specimen", "Parity", "Purity", "Mutants", "Branches", "Types", "Perf", "SARIF", "Ed25519", "Policy Gate"].map((h) => /* @__PURE__ */ jsx("th", { className: "pr-3 py-1 whitespace-nowrap", children: h }, h)) }) }),
       /* @__PURE__ */ jsx("tbody", { children: [...entries].reverse().slice(0, 12).map((e) => /* @__PURE__ */ jsxs("tr", { "data-testid": "ledger-row", children: [
         /* @__PURE__ */ jsx("td", { className: "pr-3 py-1", children: e.seq }),
         /* @__PURE__ */ jsx("td", { className: "pr-3 py-1 whitespace-nowrap", children: e.timestamp.slice(11, 19) }),
@@ -1861,6 +2192,8 @@ function LedgerPanel({ entries, intact, note, onExport, onClear }) {
         /* @__PURE__ */ jsx("td", { className: "pr-3 py-1", children: e.parity }),
         /* @__PURE__ */ jsx("td", { className: "pr-3 py-1", children: e.purity }),
         /* @__PURE__ */ jsx("td", { className: "pr-3 py-1", children: e.mutantKill ?? "-" }),
+        /* @__PURE__ */ jsx("td", { className: "pr-3 py-1 whitespace-nowrap", children: e.branches ?? "n/a" }),
+        /* @__PURE__ */ jsx("td", { className: "pr-3 py-1 whitespace-nowrap", children: e.types ?? "n/a" }),
         /* @__PURE__ */ jsx("td", { className: "pr-3 py-1", children: e.perfRatio === null ? "-" : `${e.perfRatio.toFixed(2)}x` }),
         /* @__PURE__ */ jsx("td", { className: "pr-3 py-1", children: e.sarifFindings ?? "-" }),
         /* @__PURE__ */ jsxs("td", { className: "pr-3 py-1 whitespace-nowrap", children: [

@@ -11,10 +11,10 @@ import {
   StudioError,
   appendLedger,
   auditSarif,
+  branchesProvenText,
   buildLedgerEntry,
   checkStudio,
   compareNaive,
-  evaluatePolicy,
   groupFindings,
   handoffOf,
   isFlatSchema,
@@ -29,6 +29,7 @@ import {
   sarifFileText,
   studioLabLink,
   testTamper,
+  typesInferredText,
   verifyCertificate,
   verifyLedger,
   verifySpecimen,
@@ -51,6 +52,21 @@ import {
   type VerifyStep,
 } from "./lazarus-client.js";
 import { simulateHookGate, type HookGateResult } from "./hook-gate.js";
+import {
+  DEFAULT_MEMORY,
+  MEMORY_LIMITS,
+  addNote,
+  deleteNote,
+  editNote,
+  evaluateWithMemory,
+  memoryHookEnv,
+  readMemory,
+  setFlag,
+  setThreshold,
+  type CrewMemory,
+  type MemoryFlag,
+  type MemoryResult,
+} from "./memory.js";
 import { SPECIMENS } from "./specimens.js";
 
 const APP = "lazarus-crew";
@@ -72,8 +88,10 @@ interface AppConfig {
   lazarusStudioUrl: string;
   targetLegacyDir: string;
   policy: CrewPolicy;
+  /** Crew Memory (Cross-Session Rules): saved with the other settings, in the same config object. */
+  memory: CrewMemory;
 }
-const DEFAULT_CONFIG: AppConfig = { lazarusStudioUrl: DEFAULT_STUDIO_URL, targetLegacyDir: "./src", policy: DEFAULT_POLICY };
+const DEFAULT_CONFIG: AppConfig = { lazarusStudioUrl: DEFAULT_STUDIO_URL, targetLegacyDir: "./src", policy: DEFAULT_POLICY, memory: DEFAULT_MEMORY };
 const LEDGER_KEY = "lazarus-crew:audit-ledger:v1";
 /** The ledger kept in this browser, when the host allows localStorage; a missing or broken copy is an empty ledger. */
 function loadLedger(): LedgerEntry[] {
@@ -104,6 +122,7 @@ function readConfig(data: unknown): AppConfig {
     lazarusStudioUrl: typeof src["lazarusStudioUrl"] === "string" && src["lazarusStudioUrl"] !== "" ? src["lazarusStudioUrl"] : DEFAULT_CONFIG.lazarusStudioUrl,
     targetLegacyDir: typeof src["targetLegacyDir"] === "string" && src["targetLegacyDir"] !== "" ? src["targetLegacyDir"] : DEFAULT_CONFIG.targetLegacyDir,
     policy: readPolicy(src["policy"]),
+    memory: readMemory(src["memory"]),
   };
 }
 
@@ -163,6 +182,7 @@ export default function LazarusCrewPage() {
   const [sarif, setSarif] = useState<Extra<SarifAudit>>(IDLE);
   const [gate, setGate] = useState<PolicyVerdict | null>(null);
   const [policyNote, setPolicyNote] = useState("");
+  const [memoryNote, setMemoryNote] = useState("");
   const [hookTested, setHookTested] = useState(false);
   const [ledger, setLedger] = useState<LedgerEntry[]>(loadLedger);
   const [ledgerNote, setLedgerNote] = useState("");
@@ -173,6 +193,8 @@ export default function LazarusCrewPage() {
   const sarifCodeRef = useRef<string | null>(null);
   const policyRef = useRef(config.policy);
   policyRef.current = config.policy;
+  const memoryRef = useRef(config.memory);
+  memoryRef.current = config.memory;
   const nightlyRef = useRef<string | undefined>(undefined);
   nightlyRef.current = cron.state === "ok" ? cron.value.message : undefined;
   useEffect(() => {
@@ -250,7 +272,7 @@ export default function LazarusCrewPage() {
       setConfigNote("targetLegacyDir must be a relative path inside the project (no .. segments).");
       return;
     }
-    const next = { lazarusStudioUrl: url, targetLegacyDir: dir, policy: config.policy };
+    const next = { lazarusStudioUrl: url, targetLegacyDir: dir, policy: config.policy, memory: config.memory };
     try {
       await persistConfig(next);
       setConfig(next);
@@ -347,7 +369,7 @@ export default function LazarusCrewPage() {
 
   /** Runs once per verification, after the follow-up checks: evaluates the Crew policies, then appends the signed ledger entry. */
   async function finishRun(r: VerifyReport, certFinal: Extra<CertificateVerdict>, perfFinal: Extra<PerfParity>): Promise<void> {
-    const verdict = evaluatePolicy(policyRef.current, { report: r, nightlyPrompt: nightlyRef.current });
+    const verdict = evaluateWithMemory(policyRef.current, memoryRef.current, { report: r, legacyCode: code, nightlyPrompt: nightlyRef.current });
     setGate(verdict);
     const audit = sarifLatest.current;
     const sarifFindings = audit.state === "ok" && audit.value.source.kind === "code" && sarifCodeRef.current === code ? audit.value.total : null;
@@ -374,6 +396,27 @@ export default function LazarusCrewPage() {
     } catch (err: unknown) {
       setPolicyNote("Applied for this session only, could not save: " + errorText(err));
     }
+  }
+  /** Saves Crew Memory with the app settings (the same persistConfig as every other setting). */
+  async function saveMemory(memory: CrewMemory): Promise<void> {
+    const next = { ...config, memory };
+    setConfig(next);
+    setDraft((d) => ({ ...d, memory }));
+    try {
+      await persistConfig(next);
+      setMemoryNote("Saved with the app settings.");
+    } catch (err: unknown) {
+      setMemoryNote("Applied for this session only, could not save: " + errorText(err));
+    }
+  }
+  /** Applies an edit that may be refused; returns whether it was accepted. */
+  function changeMemory(result: MemoryResult): boolean {
+    if (!result.ok) {
+      setMemoryNote(result.error);
+      return false;
+    }
+    void saveMemory(result.memory);
+    return true;
   }
   function exportLedger(): void {
     const url = URL.createObjectURL(new Blob([ledgerJson(ledgerRef.current)], { type: "application/json" }));
@@ -563,8 +606,21 @@ export default function LazarusCrewPage() {
           <HookGateTester
             hasReport={report !== null}
             certPending={cert.state === "idle" || cert.state === "running"}
-            result={hookTested && report !== null ? simulateHookGate({ legacyCode: code, report, cert, policy: config.policy }) : null}
+            result={hookTested && report !== null ? simulateHookGate({ legacyCode: code, report, cert, policy: config.policy, memory: config.memory }) : null}
             onTest={() => setHookTested(true)}
+          />
+        </Card>
+
+        <Card className="mb-6">
+          <CardTitle>Crew Memory (Cross-Session Rules)</CardTitle>
+          <MemoryPanel
+            memory={config.memory}
+            note={memoryNote}
+            onThreshold={(raw) => changeMemory(setThreshold(config.memory, raw))}
+            onFlag={(key, on) => void saveMemory(setFlag(config.memory, key, on))}
+            onAdd={(text) => changeMemory(addNote(config.memory, text))}
+            onEdit={(index, text) => changeMemory(editNote(config.memory, index, text))}
+            onDelete={(index) => changeMemory(deleteNote(config.memory, index))}
           />
         </Card>
 
@@ -634,6 +690,7 @@ export default function LazarusCrewPage() {
   );
 }
 
+const V21_NA = "The Studio sent no V21 metric for this run (async and multi-export specimens, or a Studio older than Lazarus V21).";
 const RED = { color: "#ef4444" } as const;
 const GREEN = { color: "#10b981" } as const;
 const DOT = "\u00b7";
@@ -870,6 +927,14 @@ function VerifyResult({
         <Badge>{m.ran ? `${m.killed}/${m.total} mutants killed (${m.killRatePercent}%)` : "mutation audit not run"}</Badge>
         <Badge>{tc === undefined ? "tsc --strict: not reported" : `tsc --strict: ${tc.errorCount} error${tc.errorCount === 1 ? "" : "s"}`}</Badge>
       </div>
+      <div className="flex flex-wrap gap-2" data-testid="v21-badges">
+        <Badge title={report.branchCoverage === undefined ? V21_NA : "Every if/else arm, ternary arm, short-circuit operand, loop body, switch case and catch clause of the resurrected code, counted in the Studio sandbox during the fuzz run."}>
+          {branchesProvenText(report.branchCoverage)}
+        </Badge>
+        <Badge title={report.typeInference === undefined ? V21_NA : `${report.typeInference.jsdocTagsUsed} JSDoc tag(s) and ${report.typeInference.typeofGuardsUsed} typeof guard(s) mined from the legacy code; ${report.typeInference.anyCount} explicit any.`}>
+          {typesInferredText(report.typeInference)}
+        </Badge>
+      </div>
       {report.counterexample !== undefined && <p style={{ color: "#ef4444" }}>Counterexample: {report.counterexample}</p>}
       {m.ran && !m.baselineVerified && <p style={{ color: "#ef4444" }}>Audit baseline not verified: the unmutated code already differed, so no mutant was judged.</p>}
       {m.ran && m.survived > 0 && <p className="text-muted">{m.survived} mutant(s) survived: each one is a finding to explain or a reason to widen the fuzz schema.</p>}
@@ -933,6 +998,126 @@ function HookGateTester({ hasReport, certPending, result, onTest }: { hasReport:
     </div>
   );
 }
+const MEMORY_FLAGS: ReadonlyArray<{ readonly key: MemoryFlag; readonly label: string; readonly hint: string }> = [
+  { key: "blockDeprecatedBufferCtor", label: "Block new Buffer(...) (LAZ011)", hint: "Policy Gate blocks when the resurrected code still calls new Buffer(...); the PreToolUse hook blocks any write that contains it." },
+  { key: "blockDynamicEval", label: "Block eval(...) and new Function(...) (LAZ012)", hint: "The PreToolUse hook blocks any write that contains dynamic code evaluation." },
+  { key: "preserveBitwiseInt32Ops", label: "Preserve bitwise int32 operations", hint: "Policy Gate blocks when the legacy code uses | 0, >>>, << or & and the resurrected code has no bit operation left." },
+];
+/** Crew Memory: the active cross-session rules, editable in place. Every change is saved with the app settings. */
+function MemoryPanel({
+  memory,
+  note,
+  onThreshold,
+  onFlag,
+  onAdd,
+  onEdit,
+  onDelete,
+}: {
+  memory: CrewMemory;
+  note: string;
+  onThreshold: (raw: string) => boolean;
+  onFlag: (key: MemoryFlag, on: boolean) => void;
+  onAdd: (text: string) => boolean;
+  onEdit: (index: number, text: string) => boolean;
+  onDelete: (index: number) => boolean;
+}) {
+  const [threshold, setThresholdText] = useState(String(memory.minBranchCoveragePct));
+  const [draftNote, setDraftNote] = useState("");
+  const [editing, setEditing] = useState<number | null>(null);
+  const [editText, setEditText] = useState("");
+  useEffect(() => setThresholdText(String(memory.minBranchCoveragePct)), [memory.minBranchCoveragePct]);
+  return (
+    <div className="text-sm space-y-2" data-testid="memory-panel">
+      <p className="text-xs text-muted">
+        Rules the whole team keeps across sessions. They feed the Policy Gate after every live verification and the PreToolUse hook. Saved with the app settings.
+      </p>
+      <div className="flex flex-wrap gap-2 items-center text-xs">
+        <label className="flex items-center gap-2">
+          <span className="font-bold">Minimum branch coverage (%)</span>
+          <input
+            type="number"
+            min={0}
+            max={100}
+            step={1}
+            value={threshold}
+            onChange={(e) => setThresholdText(e.target.value)}
+            aria-label="Minimum branch coverage percent"
+            className="w-24 text-xs rounded-md border border-border bg-transparent p-2"
+          />
+        </label>
+        <Btn onClick={() => onThreshold(threshold)} disabled={threshold === String(memory.minBranchCoveragePct)}>
+          Apply
+        </Btn>
+        <span className="text-muted">Active: {memory.minBranchCoveragePct}% (minBranchCoveragePct)</span>
+      </div>
+      {MEMORY_FLAGS.map((f) => (
+        <label key={f.key} className="flex items-start gap-2 text-xs" title={f.hint}>
+          <input type="checkbox" checked={memory[f.key]} onChange={(e) => onFlag(f.key, e.target.checked)} aria-label={f.label} />
+          <span>
+            <span className="font-bold">{f.label}</span>
+            <span className="block text-muted">{f.hint}</span>
+          </span>
+        </label>
+      ))}
+      <div className="text-xs space-y-1" data-testid="memory-notes">
+        <span className="font-bold">
+          Custom rule notes ({memory.notes.length}/{MEMORY_LIMITS.maxNotes})
+        </span>
+        {memory.notes.length === 0 && <p className="text-muted">No custom notes yet.</p>}
+        <ul className="space-y-1">
+          {memory.notes.map((n, i) => (
+            <li key={n} className="flex flex-wrap gap-2 items-center" data-testid="memory-note">
+              {editing === i ? (
+                <>
+                  <Input value={editText} onChange={(e) => setEditText(e.target.value)} aria-label="Edit rule note" maxLength={MEMORY_LIMITS.maxNoteChars} />
+                  <Btn
+                    onClick={() => {
+                      if (onEdit(i, editText)) setEditing(null);
+                    }}
+                  >
+                    Save
+                  </Btn>
+                  <Btn onClick={() => setEditing(null)}>Cancel</Btn>
+                </>
+              ) : (
+                <>
+                  <span className="flex-1 min-w-0 break-all">{n}</span>
+                  <Btn
+                    onClick={() => {
+                      setEditing(i);
+                      setEditText(n);
+                    }}
+                  >
+                    Edit
+                  </Btn>
+                  <Btn onClick={() => onDelete(i)}>Delete</Btn>
+                </>
+              )}
+            </li>
+          ))}
+        </ul>
+        <div className="flex flex-wrap gap-2 items-center">
+          <Input value={draftNote} onChange={(e) => setDraftNote(e.target.value)} placeholder="Add a team rule, e.g. Never ship a rewrite without a counterexample" aria-label="New rule note" maxLength={MEMORY_LIMITS.maxNoteChars} />
+          <Btn
+            onClick={() => {
+              if (onAdd(draftNote)) setDraftNote("");
+            }}
+            disabled={draftNote.trim() === ""}
+          >
+            Add rule
+          </Btn>
+        </div>
+      </div>
+      <p className="text-xs text-muted">
+        PreToolUse hook: set this in the hook's environment to apply the LAZ011 and LAZ012 rules there.
+      </p>
+      <code className="block font-mono text-xs break-all rounded-md border border-border p-2" data-testid="memory-hook-env">
+        LAZARUS_CREW_MEMORY={memoryHookEnv(memory)}
+      </code>
+      {note !== "" && <p className="text-xs text-muted">{note}</p>}
+    </div>
+  );
+}
 /** `Policy Gate: PASS` or `Policy Gate: BLOCKED (reason)`, with the rules that did not apply as the tooltip. */
 function PolicyBadge({ gate }: { gate: PolicyVerdict }) {
   return (
@@ -980,7 +1165,7 @@ function LedgerPanel({ entries, intact, note, onExport, onClear }: { entries: re
           <table className="w-full text-xs text-left">
             <thead>
               <tr className="text-muted">
-                {["#", "Time", "Specimen", "Parity", "Purity", "Mutants", "Perf", "SARIF", "Ed25519", "Policy Gate"].map((h) => (
+                {["#", "Time", "Specimen", "Parity", "Purity", "Mutants", "Branches", "Types", "Perf", "SARIF", "Ed25519", "Policy Gate"].map((h) => (
                   <th key={h} className="pr-3 py-1 whitespace-nowrap">
                     {h}
                   </th>
@@ -996,6 +1181,8 @@ function LedgerPanel({ entries, intact, note, onExport, onClear }: { entries: re
                   <td className="pr-3 py-1">{e.parity}</td>
                   <td className="pr-3 py-1">{e.purity}</td>
                   <td className="pr-3 py-1">{e.mutantKill ?? "-"}</td>
+                  <td className="pr-3 py-1 whitespace-nowrap">{e.branches ?? "n/a"}</td>
+                  <td className="pr-3 py-1 whitespace-nowrap">{e.types ?? "n/a"}</td>
                   <td className="pr-3 py-1">{e.perfRatio === null ? "-" : `${e.perfRatio.toFixed(2)}x`}</td>
                   <td className="pr-3 py-1">{e.sarifFindings ?? "-"}</td>
                   <td className="pr-3 py-1 whitespace-nowrap">

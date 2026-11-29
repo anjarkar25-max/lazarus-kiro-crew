@@ -94,6 +94,12 @@ Hooks: trigger `PreToolUse`, matcher `*`, command `node hooks/pretooluse-lazarus
 stderr when a write or export tool call carries an undeclared global leak (`LAZ008`), an unguarded key-copy loop or `__proto__` write
 (`LAZ009`), or a PR-bundle export without the `lazarus.parity`, `lazarus.purity` and `lazarus.ed25519` proof flags, and when its
 input is malformed. When a tool call is blocked, do not retry it unchanged: resurrect the code with Lazarus first (the leak becomes
-`let total = 0;`, the merge loop gets `proto-pollution-guard`), then export with the real proof flags. Never invent a flag.## Report
+`let total = 0;`, the merge loop gets `proto-pollution-guard`), then export with the real proof flags. Never invent a flag.
+
+With Crew Memory (the dashboard's Crew Memory card, handed to the hook as `LAZARUS_CREW_MEMORY`) the hook also blocks `new Buffer(...)`
+(`LAZ011`, resurrect it so it becomes `Buffer.alloc` or `Buffer.from`) and `eval(...)` / `new Function(...)` (`LAZ012`, Lazarus reports it but
+does not rewrite it, so replace it with a parser or a lookup table yourself).
+
+## Report
 For each module, give the fuzz runs and attempts, the rules kept and rolled back, the `tsc --strict` result and the
 files written. List what was not resurrected and why.
