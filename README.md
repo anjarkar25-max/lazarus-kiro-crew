@@ -9,6 +9,8 @@ ES2022 and strict TypeScript, and proves the rewrite is behaviour-preserving:
 
 Live Lazarus Studio: https://lazarus-yf0a.onrender.com
 
+**237 passing tests** (`npm test`), which makes **2,120 combined** with the 1,883 tests of `lazarus` V28 (the `2,106+` tally). `npm run typecheck`: 0 errors.
+
 > **Screenshot placeholder:** a capture of the `/apps/lazarus-crew` page goes here (`docs/screenshot.png`).
 <!-- Replace the line above with ![Lazarus Crew dashboard](docs/screenshot.png) once the image is committed. -->
 
@@ -114,6 +116,9 @@ The hook is a separate process, so it cannot read the app config. The card shows
 `false` turns one off, and a value that is not a JSON object fails closed (`exit 2`, `BLOCKED:`). The **Test PreToolUse Hook** button uses
 the live memory, so `legacyBufferPacket` shows `exit 2 · BLOCKED: LAZ011 ...` before resurrection and `exit 0` after it.
 
+### ReDoS sync with Lazarus V28 (LAZ013)
+The PreToolUse hook (`hooks/pretooluse-lazarus-gate.mjs`, policy in `hooks/gate-policy.mjs`) now also blocks catastrophic nested-quantifier regexes (`LAZ013`, `RegexDenialOfService`, CWE-1333) with `exit 2`: regex literals and `RegExp("...")` strings such as `/^([a-z0-9]+)+$/i`, `/(a+)+$/` or `/^(\w+\s?)*$/`. The rule has no Crew Memory flag and always blocks. The Policy Gate also blocks a resurrected export that still contains one. The check is a dependency-free text heuristic; the Lazarus Studio's AST audit stays the authority.
+The **tenth built-in specimen**, `legacyRedosValidator` (the Studio preset of the same name), shows `exit 2 · BLOCKED: LAZ013 ...` before resurrection and `exit 0` after Lazarus rewrites the regex to the linear `/^([a-z0-9]+)$/i`, which answers a 30-character attack string in under 5 ms.
 ### Local browser preview (dev only)
 ```bash
 npm install            # react and react-dom are root devDependencies used only by the preview

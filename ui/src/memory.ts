@@ -1,4 +1,4 @@
-import { blank, findDeprecatedBuffer } from "../../hooks/gate-policy.mjs";
+import { blank, findDeprecatedBuffer, findRedos } from "../../hooks/gate-policy.mjs";
 import { evaluatePolicy, type CrewPolicy, type PolicyRun, type PolicyVerdict } from "./lazarus-client.js";
 
 /**
@@ -124,6 +124,8 @@ export function evaluateWithMemory(policy: CrewPolicy, memory: CrewMemory, run: 
     const hit = findDeprecatedBuffer(report.modernCode)[0];
     if (hit !== undefined) reasons.push(`LAZ011 new Buffer(...) is still in the resurrected code (line ${hit.line})`);
   }
+  const redos = findRedos(report.modernCode)[0];
+  if (redos !== undefined) reasons.push(`LAZ013 catastrophic nested-quantifier regex is still in the resurrected code (line ${redos.line})`);
   if (memory.preserveBitwiseInt32Ops && usesInt32Ops(run.legacyCode) && !usesInt32Ops(report.modernCode)) {
     reasons.push("Crew Memory preserves bitwise int32 operations, but the resurrected code has none");
   }

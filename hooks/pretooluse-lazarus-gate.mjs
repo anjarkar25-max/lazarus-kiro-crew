@@ -11,7 +11,8 @@
 //
 // Crew Memory: the dashboard's Crew Memory card shows a LAZARUS_CREW_MEMORY value (a JSON object). Set it in the hook's environment to
 // hand the same rules to this process. Today the gate reads blockDeprecatedBufferCtor (LAZ011) and blockDynamicEval (LAZ012); both are
-// on when the variable is unset, and only an explicit false turns one off. A value that is not a JSON object fails closed.
+// on when the variable is unset, and only an explicit false turns one off. LAZ013 (a catastrophic nested-quantifier regex, ReDoS) has no
+// flag: it always blocks. A value that is not a JSON object fails closed.
 //
 // No npm dependency: Node 18 or later. The policy is in ./gate-policy.mjs, which the dashboard's Test PreToolUse Hook shares.
 

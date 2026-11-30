@@ -275,7 +275,7 @@ describe("preview harness: live server (Vite dev server + proxy) against a fake 
   });
   it("drives the V20 flow through the preview origin: seventh specimen, Ed25519 check, then Test PreToolUse Hook before (exit 2, LAZ009) and after (exit 0)", async () => {
     const spec = SPECIMENS[6];
-    expect(SPECIMENS).toHaveLength(9);
+    expect(SPECIMENS).toHaveLength(10);
     expect(spec?.id).toBe("legacyUnsafeMerge");
     const report = await verifySpecimen(app.url, { name: spec?.name ?? "", code: spec?.code ?? "", ...(spec?.schema !== undefined ? { schema: spec.schema } : {}) });
     expect(report).toMatchObject({ success: true, name: "legacyUnsafeMerge", purity: { proven: true } });

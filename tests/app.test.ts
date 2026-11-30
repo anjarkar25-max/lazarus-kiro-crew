@@ -1289,9 +1289,9 @@ describe("V20 dashboard: Test PreToolUse Hook control, bundle and docs", () => {
 });
 describe("V22 specimens: nine built-ins, the eighth and ninth are the Studio's V21 and V22 presets", () => {
   it("lists the nine ids in order with their schemas", () => {
-    expect(SPECIMENS).toHaveLength(9);
-    expect(SPECIMENS.map((x) => x.id)).toEqual(["stringHash32", "legacy-int-halve", "legacyReadConfigCb", "legacySubclassMeter", "legacyPromiseChain", "legacyLeakyMutator", "legacyUnsafeMerge", "legacyFrankensteinEngine", "legacyBufferPacket"]);
-    expect(new Set(SPECIMENS.map((x) => x.id)).size).toBe(9);
+    expect(SPECIMENS).toHaveLength(10);
+    expect(SPECIMENS.map((x) => x.id)).toEqual(["stringHash32", "legacy-int-halve", "legacyReadConfigCb", "legacySubclassMeter", "legacyPromiseChain", "legacyLeakyMutator", "legacyUnsafeMerge", "legacyFrankensteinEngine", "legacyBufferPacket", "legacyRedosValidator"]);
+    expect(new Set(SPECIMENS.map((x) => x.id)).size).toBe(10);
     for (const x of SPECIMENS) {
       expect(x.name, x.id).toBe(x.id);
       expect(x.label, x.id).toBe(x.id);

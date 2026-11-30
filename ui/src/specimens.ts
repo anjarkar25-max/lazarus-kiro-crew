@@ -74,4 +74,12 @@ export const SPECIMENS: ReadonlyArray<Specimen & { readonly id: string; readonly
     schema: { type: "integer", text: "string", seed: "integer" },
     note: "V22 Buffer CVE Exorcist (LAZ011): new Buffer(size) hands out uninitialized memory and new Buffer(text) guesses its argument type (DEP0005). Lazarus rewrites them to Buffer.alloc and Buffer.from and proves Object.is parity of the hex packet and its 32-bit checksum. Crew Memory blocks the legacy code at the PreToolUse hook.",
   },
+  {
+    id: "legacyRedosValidator",
+    label: "legacyRedosValidator",
+    name: "legacyRedosValidator",
+    code: "// ES5 token and tag validator (CMS plugin era): slug tokens and comma-separated tags, checked with the house regex\n/**\n * Checks a token and a comma-separated tag list against the house slug format.\n * @param {string} token slug such as \"release2024\" (letters and digits, at most 32 characters)\n * @param {string} tags comma-separated tags such as \"alpha, beta\"\n * @returns {string} \"valid\" or \"invalid\" for the token, the number of valid tags, and those tags lower-cased and joined by a pipe\n */\nfunction legacyRedosValidator(token, tags) {\n  var TOKEN_RE = /^([a-z0-9]+)+$/i;\n  var label = \"invalid\";\n  var kept = [];\n  var parts = String(tags).split(\",\");\n  for (var i = 0; i < parts.length; i++) {\n    var tag = parts[i].trim();\n    if (tag.length > 0 && tag.length <= 32 && TOKEN_RE.test(tag)) {\n      kept.push(tag.toLowerCase());\n    }\n  }\n  if (token.length <= 32 && TOKEN_RE.test(token)) {\n    label = \"valid\";\n  }\n  return label + \":\" + kept.length + \":\" + kept.join(\"|\");\n}\n\nmodule.exports = legacyRedosValidator;",
+    schema: { token: "string", tags: "string" },
+    note: "V24 ReDoS CVE Exorcist (LAZ013, RegexDenialOfService, CWE-1333): the house regex /^([a-z0-9]+)+$/i nests one quantifier inside another, so a failing 30-character token needs billions of backtracking steps. The PreToolUse hook blocks the legacy code with exit 2. Lazarus rewrites it to the linear /^([a-z0-9]+)$/i, proves Object.is parity and shows the fixed regex answering in under 5 ms; the hook then exits 0.",
+  },
 ];

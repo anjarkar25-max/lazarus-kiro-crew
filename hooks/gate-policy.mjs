@@ -9,6 +9,7 @@
 //   LAZ009  an unguarded key-copy loop (for (k in src) dst[k] = ...) or a direct __proto__ / constructor.prototype write
 //   LAZ011  new Buffer(...) (DEP0005: uninitialized memory and a guessed argument type)
 //   LAZ012  eval(...), new Function(...) or Function(...) (dynamic code injection)
+//   LAZ013  a regex with a catastrophic nested quantifier such as /^([a-z0-9]+)+$/ (RegexDenialOfService, CWE-1333); always on
 // LAZ011 and LAZ012 follow the Crew Memory flags (blockDeprecatedBufferCtor, blockDynamicEval); both are on unless a flag is explicitly false.
 
 export const GATE_ID = "lazarus-pretooluse/1";
@@ -273,7 +274,202 @@ export function findDynamicEval(code) {
   for (const m of s.matchAll(/(?<![\w$.])(?<!function\s+)(?:(eval)|(?:new\s+)?(Function))\s*\(/g)) out.push({ line: lineAt(s, m.index), call: `${m[1] ?? m[2]}(...)` });
   return out;
 }
+// ---------------------------------------------------------------------------
+// LAZ013: catastrophic nested-quantifier regex (RegexDenialOfService, CWE-1333)
+// ---------------------------------------------------------------------------
+const MAX_REGEX_CHARS = 4000;
+const MAX_REGEX_DEPTH = 40;
+const REGEX_PREFIX_KEYWORDS = new Set(["return", "typeof", "case", "in", "of", "delete", "void", "throw", "new", "else", "do", "yield", "await"]);
+/** Reads a quantifier at `i`: `*`, `+`, `?`, `{n}`, `{n,}` or `{n,m}`, plus an optional lazy `?`. Returns `{ min, max, end }` or undefined. */
+function readQuantifier(p, i) {
+  const c = p[i];
+  let min;
+  let max;
+  let end = i + 1;
+  if (c === "*") [min, max] = [0, Infinity];
+  else if (c === "+") [min, max] = [1, Infinity];
+  else if (c === "?") [min, max] = [0, 1];
+  else if (c === "{") {
+    const m = /^\{(\d+)(,(\d*))?\}/.exec(p.slice(i, i + 24));
+    if (m === null) return undefined;
+    min = Number(m[1]);
+    max = m[2] === undefined ? min : m[3] === "" ? Infinity : Number(m[3]);
+    end = i + m[0].length;
+  } else return undefined;
+  if (p[end] === "?") end++;
+  return { min, max, end };
+}
+/** Parses a regex source into `{ alts }`, each alternative a list of consuming atoms `{ min, max, alts? }`. Zero-width atoms are dropped. Returns undefined when it is too deep. */
+function parseRegexSource(p) {
+  let i = 0;
+  const parseAlts = (depth) => {
+    if (depth > MAX_REGEX_DEPTH) throw new RangeError("regex nesting too deep");
+    const alts = [[]];
+    while (i < p.length) {
+      const c = p[i];
+      if (c === ")") break;
+      if (c === "|") {
+        alts.push([]);
+        i++;
+        continue;
+      }
+      let atom;
+      let zeroWidth = false;
+      if (c === "\\") {
+        zeroWidth = /^\\[bB]/.test(p.slice(i, i + 2));
+        i += 2;
+        atom = { min: 1, max: 1 };
+      } else if (c === "[") {
+        i++;
+        while (i < p.length && p[i] !== "]") i += p[i] === "\\" ? 2 : 1;
+        i++;
+        atom = { min: 1, max: 1 };
+      } else if (c === "(") {
+        i++;
+        if (p[i] === "?") {
+          const look = /^\?(<=|<!|=|!)/.exec(p.slice(i, i + 3));
+          if (look !== null) {
+            zeroWidth = true;
+            i += 1 + look[1].length;
+          } else if (p[i + 1] === ":") {
+            i += 2;
+          } else {
+            const named = /^\?<[^>]*>/.exec(p.slice(i, i + 80));
+            i += named === null ? 1 : named[0].length;
+          }
+        }
+        const inner = parseAlts(depth + 1);
+        if (p[i] === ")") i++;
+        atom = { min: 1, max: 1, alts: inner };
+      } else {
+        zeroWidth = c === "^" || c === "$";
+        i++;
+        atom = { min: 1, max: 1 };
+      }
+      const q = readQuantifier(p, i);
+      if (q !== undefined) {
+        atom.min = q.min;
+        atom.max = q.max;
+        i = q.end;
+      }
+      if (!zeroWidth) alts[alts.length - 1].push(atom);
+    }
+    return alts;
+  };
+  try {
+    return parseAlts(0);
+  } catch {
+    return undefined;
+  }
+}
+const canEndUnbounded = (atom) => atom.max === Infinity || (atom.alts !== undefined && atom.alts.some(altEndsUnbounded));
+/** True when the alternative can finish inside an unbounded repeat, with nothing mandatory after it and no fixed delimiter before it. */
+function altEndsUnbounded(alt) {
+  for (let k = alt.length - 1; k >= 0; k--) {
+    const atom = alt[k];
+    const ends = canEndUnbounded(atom);
+    if (ends) {
+      for (let j = 0; j < k; j++) if (alt[j].min >= 1 && !canEndUnbounded(alt[j])) return false;
+      return true;
+    }
+    if (atom.min >= 1) return false;
+  }
+  return false;
+}
+function hasNestedQuantifier(alts) {
+  for (const alt of alts) {
+    for (const atom of alt) {
+      if (atom.alts === undefined) continue;
+      if (atom.max === Infinity && atom.alts.some(altEndsUnbounded)) return true;
+      if (hasNestedQuantifier(atom.alts)) return true;
+    }
+  }
+  return false;
+}
+/** True when `pattern` (a regex source) has a group repeated without bound around an inner unbounded repeat, e.g. `(a+)+`, `([a-z0-9]+)*`, `(\w+\s?)+`. */
+export function isCatastrophicRegex(pattern) {
+  if (pattern.length > MAX_REGEX_CHARS) return false;
+  const alts = parseRegexSource(pattern);
+  return alts !== undefined && hasNestedQuantifier(alts);
+}
+/**
+ * LAZ013: every regex literal and `RegExp("...")` string whose pattern has a catastrophic nested quantifier. Comments are skipped, and
+ * strings are skipped unless they are the first argument of RegExp(...). Returns `{ line, pattern, via }`.
+ */
+export function findRedos(code) {
+  const out = [];
+  const n = code.length;
+  let i = 0;
+  let line = 1;
+  let prev = "";
+  const addLines = (from, to) => {
+    for (let j = from; j < to; j++) if (code[j] === "\n") line++;
+  };
+  while (i < n) {
+    const c = code[i];
+    if (c === "\n") {
+      line++;
+      i++;
+    } else if (/\s/.test(c)) {
+      i++;
+    } else if (c === "/" && code[i + 1] === "/") {
+      while (i < n && code[i] !== "\n") i++;
+    } else if (c === "/" && code[i + 1] === "*") {
+      const end = code.indexOf("*/", i + 2);
+      const stop = end < 0 ? n : end + 2;
+      addLines(i, stop);
+      i = stop;
+    } else if (c === '"' || c === "'" || c === "`") {
+      const start = i;
+      i++;
+      while (i < n && code[i] !== c) {
+        if (code[i] === "\\") i++;
+        else if (c !== "`" && code[i] === "\n") break;
+        i++;
+      }
+      const body = code.slice(start + 1, Math.min(i, n));
+      if (c !== "`" && /\bRegExp\s*\(\s*$/.test(code.slice(Math.max(0, start - 40), start)) && isCatastrophicRegex(body.replace(/\\([\\'"])/g, "$1"))) {
+        out.push({ line, pattern: body.replace(/\\([\\'"])/g, "$1"), via: "RegExp(...)" });
+      }
+      addLines(start, Math.min(i, n));
+      i++;
+      prev = c;
+    } else if (c === "/") {
+      const word = /([A-Za-z_$][\w$]*)$/.exec(code.slice(Math.max(0, i - 12), i).trimEnd());
+      const isRegex = prev === "" || "(,=:[!&|?{};+-*%<>~^".includes(prev) || (word !== null && REGEX_PREFIX_KEYWORDS.has(word[1]));
+      let j = i + 1;
+      let inClass = false;
+      let closed = false;
+      if (isRegex) {
+        for (; j < n && code[j] !== "\n"; j++) {
+          if (code[j] === "\\") j++;
+          else if (code[j] === "[") inClass = true;
+          else if (code[j] === "]") inClass = false;
+          else if (code[j] === "/" && !inClass) {
+            closed = true;
+            break;
+          }
+        }
+      }
+      if (closed && j > i + 1) {
+        const source = code.slice(i + 1, j);
+        if (isCatastrophicRegex(source)) out.push({ line, pattern: source, via: "regex literal" });
+        i = j + 1;
+        while (i < n && /[a-z]/i.test(code[i])) i++;
+        prev = "a";
+      } else {
+        i++;
+        prev = "/";
+      }
+    } else {
+      prev = c;
+      i++;
+    }
+  }
+  return out;
+}
 /** The Crew Memory flags the gate reads. Both default to on. */
+const clip = (s) => (s.length > 60 ? `/${s.slice(0, 57)}.../` : `/${s}/`);
 export const GATE_MEMORY_DEFAULTS = Object.freeze({ blockDeprecatedBufferCtor: true, blockDynamicEval: true });
 /**
  * Reads the gate flags from a Crew Memory object. Only an explicit `false` turns a flag off, so a typo or a wrong type keeps the
@@ -359,6 +555,11 @@ export function evaluateGate(event, opts = {}) {
     if (buffers.length > 0) {
       findings.push(...buffers.map((b) => ({ rule: "LAZ011", line: b.line, message: "deprecated new Buffer(...) constructor (DEP0005)" })));
       reasons.push(`LAZ011 deprecated new Buffer(...) at line ${buffers[0]?.line}: use Buffer.alloc(size) or Buffer.from(data)`);
+    }
+    const redos = findRedos(code);
+    if (redos.length > 0) {
+      findings.push(...redos.map((r) => ({ rule: "LAZ013", line: r.line, message: `catastrophic nested-quantifier regex (RegexDenialOfService, CWE-1333): ${clip(r.pattern)}` })));
+      reasons.push(`LAZ013 catastrophic nested-quantifier regex (RegexDenialOfService) at line ${redos[0]?.line}: ${clip(redos[0]?.pattern ?? "")} backtracks exponentially, use one linear quantifier like ([a-z0-9]+)`);
     }
     const evals = memory.blockDynamicEval ? findDynamicEval(code) : [];
     if (evals.length > 0) {

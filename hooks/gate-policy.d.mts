@@ -10,7 +10,7 @@ export interface PollutionFinding {
   readonly message: string;
 }
 export interface GateFinding {
-  readonly rule: "LAZ008" | "LAZ009" | "LAZ011" | "LAZ012";
+  readonly rule: "LAZ008" | "LAZ009" | "LAZ011" | "LAZ012" | "LAZ013";
   readonly line: number;
   readonly message: string;
 }
@@ -50,6 +50,16 @@ export interface DynamicEvalFinding {
 export const GATE_MEMORY_DEFAULTS: GateMemory;
 /** Only an explicit `false` turns a flag off. Throws for a value that is neither undefined, null nor an object. */
 export function readGateMemory(raw: unknown): GateMemory;
+export interface RedosFinding {
+  readonly line: number;
+  /** The regex source, without slashes or flags. */
+  readonly pattern: string;
+  readonly via: "regex literal" | "RegExp(...)";
+}
+/** True for a regex source with a group repeated without bound around an inner unbounded repeat, e.g. (a+)+. */
+export function isCatastrophicRegex(pattern: string): boolean;
+/** LAZ013: regex literals and RegExp("...") strings with a catastrophic nested quantifier. */
+export function findRedos(code: string): RedosFinding[];
 export function findDeprecatedBuffer(code: string): Array<{ readonly line: number }>;
 export function findDynamicEval(code: string): DynamicEvalFinding[];
 export function blank(code: string, keepStrings: boolean): string;

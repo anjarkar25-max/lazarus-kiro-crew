@@ -145,9 +145,9 @@ describe("hooks/gate-policy.mjs detectors", () => {
   });
 });
 
-describe("the 9 specimens through the hook policy", () => {
-  it("blocks exactly the LAZ008, LAZ009 and LAZ011 specimens before resurrection", () => {
-    expect(SPECIMENS).toHaveLength(9);
+describe("the 10 specimens through the hook policy", () => {
+  it("blocks exactly the LAZ008, LAZ009, LAZ011 and LAZ013 specimens before resurrection", () => {
+    expect(SPECIMENS).toHaveLength(10);
     const rules = Object.fromEntries(
       SPECIMENS.map((s) => [s.id, evaluateGate({ tool_name: "fs_write", tool_input: { path: "legacy.cjs", content: s.code } }).findings.map((f) => f.rule)])
     );
@@ -161,6 +161,7 @@ describe("the 9 specimens through the hook policy", () => {
       legacyUnsafeMerge: ["LAZ009"],
       legacyFrankensteinEngine: ["LAZ008", "LAZ009"],
       legacyBufferPacket: ["LAZ011", "LAZ011"],
+      legacyRedosValidator: ["LAZ013"],
     });
     for (const s of SPECIMENS) expect(() => parse(s.code, { ecmaVersion: "latest", sourceType: "script" }), s.id).not.toThrow();
   });

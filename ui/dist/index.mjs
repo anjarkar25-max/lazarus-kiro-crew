@@ -867,6 +867,190 @@ function findDynamicEval(code) {
   for (const m of s.matchAll(new RegExp("(?<![\\w$.])(?<!function\\s+)(?:(eval)|(?:new\\s+)?(Function))\\s*\\(", "g"))) out.push({ line: lineAt(s, m.index), call: `${m[1] ?? m[2]}(...)` });
   return out;
 }
+const MAX_REGEX_CHARS = 4e3;
+const MAX_REGEX_DEPTH = 40;
+const REGEX_PREFIX_KEYWORDS = /* @__PURE__ */ new Set(["return", "typeof", "case", "in", "of", "delete", "void", "throw", "new", "else", "do", "yield", "await"]);
+function readQuantifier(p, i) {
+  const c = p[i];
+  let min;
+  let max;
+  let end = i + 1;
+  if (c === "*") [min, max] = [0, Infinity];
+  else if (c === "+") [min, max] = [1, Infinity];
+  else if (c === "?") [min, max] = [0, 1];
+  else if (c === "{") {
+    const m = /^\{(\d+)(,(\d*))?\}/.exec(p.slice(i, i + 24));
+    if (m === null) return void 0;
+    min = Number(m[1]);
+    max = m[2] === void 0 ? min : m[3] === "" ? Infinity : Number(m[3]);
+    end = i + m[0].length;
+  } else return void 0;
+  if (p[end] === "?") end++;
+  return { min, max, end };
+}
+function parseRegexSource(p) {
+  let i = 0;
+  const parseAlts = (depth) => {
+    if (depth > MAX_REGEX_DEPTH) throw new RangeError("regex nesting too deep");
+    const alts = [[]];
+    while (i < p.length) {
+      const c = p[i];
+      if (c === ")") break;
+      if (c === "|") {
+        alts.push([]);
+        i++;
+        continue;
+      }
+      let atom;
+      let zeroWidth = false;
+      if (c === "\\") {
+        zeroWidth = /^\\[bB]/.test(p.slice(i, i + 2));
+        i += 2;
+        atom = { min: 1, max: 1 };
+      } else if (c === "[") {
+        i++;
+        while (i < p.length && p[i] !== "]") i += p[i] === "\\" ? 2 : 1;
+        i++;
+        atom = { min: 1, max: 1 };
+      } else if (c === "(") {
+        i++;
+        if (p[i] === "?") {
+          const look = /^\?(<=|<!|=|!)/.exec(p.slice(i, i + 3));
+          if (look !== null) {
+            zeroWidth = true;
+            i += 1 + look[1].length;
+          } else if (p[i + 1] === ":") {
+            i += 2;
+          } else {
+            const named = /^\?<[^>]*>/.exec(p.slice(i, i + 80));
+            i += named === null ? 1 : named[0].length;
+          }
+        }
+        const inner = parseAlts(depth + 1);
+        if (p[i] === ")") i++;
+        atom = { min: 1, max: 1, alts: inner };
+      } else {
+        zeroWidth = c === "^" || c === "$";
+        i++;
+        atom = { min: 1, max: 1 };
+      }
+      const q = readQuantifier(p, i);
+      if (q !== void 0) {
+        atom.min = q.min;
+        atom.max = q.max;
+        i = q.end;
+      }
+      if (!zeroWidth) alts[alts.length - 1].push(atom);
+    }
+    return alts;
+  };
+  try {
+    return parseAlts(0);
+  } catch {
+    return void 0;
+  }
+}
+const canEndUnbounded = (atom) => atom.max === Infinity || atom.alts !== void 0 && atom.alts.some(altEndsUnbounded);
+function altEndsUnbounded(alt) {
+  for (let k = alt.length - 1; k >= 0; k--) {
+    const atom = alt[k];
+    const ends = canEndUnbounded(atom);
+    if (ends) {
+      for (let j = 0; j < k; j++) if (alt[j].min >= 1 && !canEndUnbounded(alt[j])) return false;
+      return true;
+    }
+    if (atom.min >= 1) return false;
+  }
+  return false;
+}
+function hasNestedQuantifier(alts) {
+  for (const alt of alts) {
+    for (const atom of alt) {
+      if (atom.alts === void 0) continue;
+      if (atom.max === Infinity && atom.alts.some(altEndsUnbounded)) return true;
+      if (hasNestedQuantifier(atom.alts)) return true;
+    }
+  }
+  return false;
+}
+function isCatastrophicRegex(pattern) {
+  if (pattern.length > MAX_REGEX_CHARS) return false;
+  const alts = parseRegexSource(pattern);
+  return alts !== void 0 && hasNestedQuantifier(alts);
+}
+function findRedos(code) {
+  const out = [];
+  const n = code.length;
+  let i = 0;
+  let line = 1;
+  let prev = "";
+  const addLines = (from, to) => {
+    for (let j = from; j < to; j++) if (code[j] === "\n") line++;
+  };
+  while (i < n) {
+    const c = code[i];
+    if (c === "\n") {
+      line++;
+      i++;
+    } else if (/\s/.test(c)) {
+      i++;
+    } else if (c === "/" && code[i + 1] === "/") {
+      while (i < n && code[i] !== "\n") i++;
+    } else if (c === "/" && code[i + 1] === "*") {
+      const end = code.indexOf("*/", i + 2);
+      const stop = end < 0 ? n : end + 2;
+      addLines(i, stop);
+      i = stop;
+    } else if (c === '"' || c === "'" || c === "`") {
+      const start = i;
+      i++;
+      while (i < n && code[i] !== c) {
+        if (code[i] === "\\") i++;
+        else if (c !== "`" && code[i] === "\n") break;
+        i++;
+      }
+      const body = code.slice(start + 1, Math.min(i, n));
+      if (c !== "`" && /\bRegExp\s*\(\s*$/.test(code.slice(Math.max(0, start - 40), start)) && isCatastrophicRegex(body.replace(/\\([\\'"])/g, "$1"))) {
+        out.push({ line, pattern: body.replace(/\\([\\'"])/g, "$1"), via: "RegExp(...)" });
+      }
+      addLines(start, Math.min(i, n));
+      i++;
+      prev = c;
+    } else if (c === "/") {
+      const word = /([A-Za-z_$][\w$]*)$/.exec(code.slice(Math.max(0, i - 12), i).trimEnd());
+      const isRegex = prev === "" || "(,=:[!&|?{};+-*%<>~^".includes(prev) || word !== null && REGEX_PREFIX_KEYWORDS.has(word[1]);
+      let j = i + 1;
+      let inClass = false;
+      let closed = false;
+      if (isRegex) {
+        for (; j < n && code[j] !== "\n"; j++) {
+          if (code[j] === "\\") j++;
+          else if (code[j] === "[") inClass = true;
+          else if (code[j] === "]") inClass = false;
+          else if (code[j] === "/" && !inClass) {
+            closed = true;
+            break;
+          }
+        }
+      }
+      if (closed && j > i + 1) {
+        const source = code.slice(i + 1, j);
+        if (isCatastrophicRegex(source)) out.push({ line, pattern: source, via: "regex literal" });
+        i = j + 1;
+        while (i < n && /[a-z]/i.test(code[i])) i++;
+        prev = "a";
+      } else {
+        i++;
+        prev = "/";
+      }
+    } else {
+      prev = c;
+      i++;
+    }
+  }
+  return out;
+}
+const clip = (s) => s.length > 60 ? `/${s.slice(0, 57)}.../` : `/${s}/`;
 const GATE_MEMORY_DEFAULTS = Object.freeze({ blockDeprecatedBufferCtor: true, blockDynamicEval: true });
 function readGateMemory(raw) {
   if (raw === void 0 || raw === null) return { ...GATE_MEMORY_DEFAULTS };
@@ -937,6 +1121,11 @@ function evaluateGate(event, opts = {}) {
     if (buffers.length > 0) {
       findings.push(...buffers.map((b) => ({ rule: "LAZ011", line: b.line, message: "deprecated new Buffer(...) constructor (DEP0005)" })));
       reasons.push(`LAZ011 deprecated new Buffer(...) at line ${buffers[0]?.line}: use Buffer.alloc(size) or Buffer.from(data)`);
+    }
+    const redos = findRedos(code);
+    if (redos.length > 0) {
+      findings.push(...redos.map((r) => ({ rule: "LAZ013", line: r.line, message: `catastrophic nested-quantifier regex (RegexDenialOfService, CWE-1333): ${clip(r.pattern)}` })));
+      reasons.push(`LAZ013 catastrophic nested-quantifier regex (RegexDenialOfService) at line ${redos[0]?.line}: ${clip(redos[0]?.pattern ?? "")} backtracks exponentially, use one linear quantifier like ([a-z0-9]+)`);
     }
     const evals = memory.blockDynamicEval ? findDynamicEval(code) : [];
     if (evals.length > 0) {
@@ -1074,6 +1263,8 @@ function evaluateWithMemory(policy, memory, run) {
     const hit = findDeprecatedBuffer(report.modernCode)[0];
     if (hit !== void 0) reasons.push(`LAZ011 new Buffer(...) is still in the resurrected code (line ${hit.line})`);
   }
+  const redos = findRedos(report.modernCode)[0];
+  if (redos !== void 0) reasons.push(`LAZ013 catastrophic nested-quantifier regex is still in the resurrected code (line ${redos.line})`);
   if (memory.preserveBitwiseInt32Ops && usesInt32Ops(run.legacyCode) && !usesInt32Ops(report.modernCode)) {
     reasons.push("Crew Memory preserves bitwise int32 operations, but the resurrected code has none");
   }
@@ -1150,6 +1341,14 @@ const SPECIMENS = [
     code: '// ES5 binary packet encoder (Node.js 0.10 era): [type][length hi][length lo][payload...][checksum]\n/**\n * Encodes one message as a hex packet followed by its 32-bit checksum.\n * @param {number} type message type (only the low byte is sent)\n * @param {string} text payload, sent as UTF-8\n * @param {number} seed checksum seed\n * @returns {string} the packet as hex, a colon and the unsigned 32-bit checksum\n */\nfunction legacyBufferPacket(type, text, seed) {\n  var payload = new Buffer(text, "utf8");\n  var packet = new Buffer(payload.length + 4);\n  var sum = seed | 0;\n  packet[0] = type & 0xff;\n  packet[1] = (payload.length >> 8) & 0xff;\n  packet[2] = payload.length & 0xff;\n  for (var i = 0; i < payload.length; i++) {\n    packet[3 + i] = payload[i];\n    sum = ((sum << 5) - sum + payload[i]) | 0;\n  }\n  packet[packet.length - 1] = (sum + text.length) & 0xff;\n  return packet.toString("hex") + ":" + (sum >>> 0);\n}\n\nmodule.exports = legacyBufferPacket;',
     schema: { type: "integer", text: "string", seed: "integer" },
     note: "V22 Buffer CVE Exorcist (LAZ011): new Buffer(size) hands out uninitialized memory and new Buffer(text) guesses its argument type (DEP0005). Lazarus rewrites them to Buffer.alloc and Buffer.from and proves Object.is parity of the hex packet and its 32-bit checksum. Crew Memory blocks the legacy code at the PreToolUse hook."
+  },
+  {
+    id: "legacyRedosValidator",
+    label: "legacyRedosValidator",
+    name: "legacyRedosValidator",
+    code: '// ES5 token and tag validator (CMS plugin era): slug tokens and comma-separated tags, checked with the house regex\n/**\n * Checks a token and a comma-separated tag list against the house slug format.\n * @param {string} token slug such as "release2024" (letters and digits, at most 32 characters)\n * @param {string} tags comma-separated tags such as "alpha, beta"\n * @returns {string} "valid" or "invalid" for the token, the number of valid tags, and those tags lower-cased and joined by a pipe\n */\nfunction legacyRedosValidator(token, tags) {\n  var TOKEN_RE = /^([a-z0-9]+)+$/i;\n  var label = "invalid";\n  var kept = [];\n  var parts = String(tags).split(",");\n  for (var i = 0; i < parts.length; i++) {\n    var tag = parts[i].trim();\n    if (tag.length > 0 && tag.length <= 32 && TOKEN_RE.test(tag)) {\n      kept.push(tag.toLowerCase());\n    }\n  }\n  if (token.length <= 32 && TOKEN_RE.test(token)) {\n    label = "valid";\n  }\n  return label + ":" + kept.length + ":" + kept.join("|");\n}\n\nmodule.exports = legacyRedosValidator;',
+    schema: { token: "string", tags: "string" },
+    note: "V24 ReDoS CVE Exorcist (LAZ013, RegexDenialOfService, CWE-1333): the house regex /^([a-z0-9]+)+$/i nests one quantifier inside another, so a failing 30-character token needs billions of backtracking steps. The PreToolUse hook blocks the legacy code with exit 2. Lazarus rewrites it to the linear /^([a-z0-9]+)$/i, proves Object.is parity and shows the fixed regex answering in under 5 ms; the hook then exits 0."
   }
 ];
 const APP = "lazarus-crew";
