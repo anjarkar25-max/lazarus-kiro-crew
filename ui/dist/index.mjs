@@ -1,8 +1,8 @@
-import { jsxs, Fragment, jsx } from "react/jsx-runtime";
+import { jsxs, jsx, Fragment as Fragment$1 } from "react/jsx-runtime";
 import { useAppApi, useAppInfo, useNotify, useChatLauncher, useAppEvents } from "@kirocrew/app-sdk";
 import { PageHeader, StatCard, Card, CardTitle, Btn, Input, Badge, EmptyState } from "@kirocrew/app-sdk/ui";
 import { Zap, Send, ShieldCheck, Activity, ChevronDown, ChevronRight, CalendarClock, Download } from "lucide-react";
-import { useState, useRef, useEffect, useCallback } from "react";
+import { useMemo, Fragment, useState, createElement, useRef, useEffect, useCallback } from "react";
 class StudioError extends Error {
   constructor(kind, message, status) {
     super(message);
@@ -1179,6 +1179,749 @@ function simulateHookGate(input) {
   const after = evaluateGate(event(input.report.modernCode, flags), { event: "PreToolUse", memory: input.memory });
   return { before: side(before, void 0), after: side(after, flags) };
 }
+const KEYWORDS = /* @__PURE__ */ new Set([
+  "abstract",
+  "as",
+  "async",
+  "await",
+  "break",
+  "case",
+  "catch",
+  "class",
+  "const",
+  "continue",
+  "debugger",
+  "declare",
+  "default",
+  "delete",
+  "do",
+  "else",
+  "enum",
+  "export",
+  "extends",
+  "finally",
+  "for",
+  "function",
+  "if",
+  "implements",
+  "import",
+  "in",
+  "instanceof",
+  "interface",
+  "keyof",
+  "let",
+  "namespace",
+  "new",
+  "of",
+  "package",
+  "private",
+  "protected",
+  "public",
+  "readonly",
+  "return",
+  "satisfies",
+  "static",
+  "super",
+  "switch",
+  "this",
+  "throw",
+  "try",
+  "typeof",
+  "var",
+  "void",
+  "while",
+  "with",
+  "yield"
+]);
+const CONSTANTS = /* @__PURE__ */ new Set(["true", "false", "null", "undefined", "NaN", "Infinity"]);
+const PRIMITIVE_TYPES = /* @__PURE__ */ new Set(["string", "number", "boolean", "unknown", "never", "any", "object", "symbol", "bigint"]);
+const TYPE_CONTEXT = /* @__PURE__ */ new Set([":", "<", "|", "&", "as", "extends", "keyof"]);
+const OPERATORS = [
+  ">>>=",
+  "...",
+  "===",
+  "!==",
+  "**=",
+  "<<=",
+  ">>=",
+  ">>>",
+  "&&=",
+  "||=",
+  "??=",
+  "=>",
+  "==",
+  "!=",
+  "<=",
+  ">=",
+  "&&",
+  "||",
+  "??",
+  "?.",
+  "++",
+  "--",
+  "+=",
+  "-=",
+  "*=",
+  "/=",
+  "%=",
+  "&=",
+  "|=",
+  "^=",
+  "<<",
+  ">>",
+  "**"
+];
+const NUMBER = /0[xX][0-9a-fA-F_]+n?|0[bB][01_]+n?|0[oO][0-7_]+n?|(?:\d[\d_]*\.?[\d_]*|\.\d[\d_]*)(?:[eE][+-]?\d+)?n?/y;
+const isIdentStart = (c) => /[A-Za-z_$]/.test(c) || c.charCodeAt(0) > 127;
+const isIdentPart = (c) => /[\w$]/.test(c) || c.charCodeAt(0) > 127;
+const isSpace = (c) => c === " " || c === "	" || c === "\n" || c === "\r" || c === "\f" || c === "\v" || c === " " || c === "\uFEFF" || c === "\u2028" || c === "\u2029";
+function scanString(code, start) {
+  const quote = code[start];
+  let i = start + 1;
+  while (i < code.length) {
+    const c = code[i];
+    if (c === "\\") {
+      i += 2;
+      continue;
+    }
+    if (c === quote) return { end: i + 1, closed: true };
+    if (c === "\n") return { end: i, closed: false };
+    i++;
+  }
+  return { end: code.length, closed: false };
+}
+function scanTemplate(code, start) {
+  let i = start + 1;
+  while (i < code.length) {
+    const c = code[i];
+    if (c === "\\") {
+      i += 2;
+      continue;
+    }
+    if (c === "`") return { end: i + 1, closed: true };
+    i++;
+  }
+  return { end: code.length, closed: false };
+}
+function scanRegex(code, start) {
+  let i = start + 1;
+  let inClass = false;
+  while (i < code.length) {
+    const c = code[i];
+    if (c === "\n" || c === "\r") return -1;
+    if (c === "\\") {
+      i += 2;
+      continue;
+    }
+    if (c === "[") inClass = true;
+    else if (c === "]") inClass = false;
+    else if (c === "/" && !inClass) {
+      i++;
+      while (i < code.length && /[a-z]/.test(code[i] ?? "")) i++;
+      return i;
+    }
+    i++;
+  }
+  return -1;
+}
+const clampEnd = (end, length) => Math.min(end, length);
+function tokenize(code) {
+  const tokens = [];
+  const n = code.length;
+  let prev = void 0;
+  const push = (token) => {
+    tokens.push(token);
+    if (token.type !== "ws" && token.type !== "comment") prev = token;
+  };
+  const nextSignificant = (from) => {
+    let j = from;
+    while (j < n && isSpace(code[j] ?? "")) j++;
+    return code[j] ?? "";
+  };
+  let i = 0;
+  while (i < n) {
+    const c = code[i] ?? "";
+    const two = code.slice(i, i + 2);
+    if (isSpace(c)) {
+      let j = i + 1;
+      while (j < n && isSpace(code[j] ?? "")) j++;
+      push({ type: "ws", text: code.slice(i, j) });
+      i = j;
+    } else if (two === "//") {
+      let j = i + 2;
+      while (j < n && code[j] !== "\n") j++;
+      push({ type: "comment", text: code.slice(i, j) });
+      i = j;
+    } else if (two === "/*") {
+      const close = code.indexOf("*/", i + 2);
+      const end = close < 0 ? n : close + 2;
+      push(close < 0 ? { type: "comment", text: code.slice(i, end), unterminated: true } : { type: "comment", text: code.slice(i, end) });
+      i = end;
+    } else if (c === '"' || c === "'") {
+      const { end, closed } = scanString(code, i);
+      const e = Math.max(clampEnd(end, n), i + 1);
+      push(closed ? { type: "string", text: code.slice(i, e) } : { type: "string", text: code.slice(i, e), unterminated: true });
+      i = e;
+    } else if (c === "`") {
+      const { end, closed } = scanTemplate(code, i);
+      const e = clampEnd(end, n);
+      push(closed ? { type: "string", text: code.slice(i, e) } : { type: "string", text: code.slice(i, e), unterminated: true });
+      i = e;
+    } else if (/\d/.test(c) || c === "." && /\d/.test(code[i + 1] ?? "")) {
+      NUMBER.lastIndex = i;
+      const m = NUMBER.exec(code);
+      const end = m !== null && m[0].length > 0 ? i + m[0].length : i + 1;
+      push({ type: "number", text: code.slice(i, end) });
+      i = end;
+    } else if (isIdentStart(c)) {
+      let j = i + 1;
+      while (j < n && isIdentPart(code[j] ?? "")) j++;
+      const word = code.slice(i, j);
+      const afterDot = prev?.type === "punct" && (prev.text === "." || prev.text === "?.");
+      const call = nextSignificant(j) === "(";
+      let type;
+      if (afterDot) type = call ? "function" : "property";
+      else if (KEYWORDS.has(word)) type = "keyword";
+      else if (CONSTANTS.has(word)) type = "constant";
+      else if (PRIMITIVE_TYPES.has(word) && prev !== void 0 && TYPE_CONTEXT.has(prev.text)) type = "type";
+      else if (call) type = "function";
+      else if (/^[A-Z]/.test(word)) type = "type";
+      else type = "ident";
+      push({ type, text: word });
+      i = j;
+    } else {
+      let done = false;
+      if (c === "/") {
+        const valueBefore = prev !== void 0 && (prev.type !== "punct" && prev.type !== "keyword" || prev.text === ")" || prev.text === "]" || prev.text === "}" || prev.type === "keyword" && prev.text === "this");
+        if (!valueBefore) {
+          const end = scanRegex(code, i);
+          if (end > 0) {
+            push({ type: "regex", text: code.slice(i, end) });
+            i = end;
+            done = true;
+          }
+        }
+      }
+      if (!done) {
+        const op = OPERATORS.find((o) => code.startsWith(o, i));
+        if (op !== void 0) {
+          push({ type: "punct", text: op });
+          i += op.length;
+        } else if (/[{}()[\];,.<>+\-*/%&|^!~?:=]/.test(c)) {
+          push({ type: "punct", text: c });
+          i += 1;
+        } else {
+          const cp = code.codePointAt(i) ?? 0;
+          const len = cp > 65535 ? 2 : 1;
+          push({ type: "other", text: code.slice(i, i + len) });
+          i += len;
+        }
+      }
+    }
+  }
+  return tokens;
+}
+const significant = (tokens) => tokens.filter((t) => t.type !== "ws" && t.type !== "comment");
+function tokenClass(type) {
+  return type === "ws" || type === "ident" ? void 0 : `tok-${type}`;
+}
+function highlightLines(code) {
+  const lines = [[]];
+  for (const token of tokenize(code)) {
+    const parts = token.text.split("\n");
+    parts.forEach((part, j) => {
+      if (j > 0) lines.push([]);
+      if (part !== "") lines[lines.length - 1]?.push({ ...token, text: part });
+    });
+  }
+  return lines.map((tokens) => ({ tokens }));
+}
+const DIFF_MAX_LINES = 400;
+function diffLines(beforeCode, afterCode) {
+  const a = beforeCode.split("\n").map((l) => l.trim());
+  const b = afterCode.split("\n").map((l) => l.trim());
+  if (a.length > DIFF_MAX_LINES || b.length > DIFF_MAX_LINES) return { before: a.map(() => "same"), after: b.map(() => "same"), skipped: true };
+  const w = b.length + 1;
+  const table = new Uint16Array((a.length + 1) * w);
+  for (let i2 = a.length - 1; i2 >= 0; i2--) {
+    for (let j2 = b.length - 1; j2 >= 0; j2--) {
+      table[i2 * w + j2] = a[i2] === b[j2] ? (table[(i2 + 1) * w + j2 + 1] ?? 0) + 1 : Math.max(table[(i2 + 1) * w + j2] ?? 0, table[i2 * w + j2 + 1] ?? 0);
+    }
+  }
+  const before = a.map(() => "del");
+  const after = b.map(() => "add");
+  let i = 0;
+  let j = 0;
+  while (i < a.length && j < b.length) {
+    if (a[i] === b[j]) {
+      before[i] = "same";
+      after[j] = "same";
+      i++;
+      j++;
+    } else if ((table[(i + 1) * w + j] ?? 0) >= (table[i * w + j + 1] ?? 0)) i++;
+    else j++;
+  }
+  return { before, after, skipped: false };
+}
+const RULE_META = {
+  LAZ001: { name: "BitwiseTruncation", severity: "medium", pillar: "bitwise-types" },
+  LAZ002: { name: "ErrorFirstCallback", severity: "medium", pillar: "bitwise-types" },
+  LAZ003: { name: "PrototypeChain", severity: "medium", pillar: "prototype-leaks" },
+  LAZ004: { name: "VarOrArgumentsHoisting", severity: "medium", pillar: "memory-buffer" },
+  LAZ005: { name: "CircularOrUnresolvableRequire", severity: "medium", pillar: "prototype-leaks" },
+  LAZ006: { name: "UnparseableFile", severity: "high", pillar: "memory-buffer" },
+  LAZ007: { name: "PromiseChain", severity: "medium", pillar: "bitwise-types" },
+  LAZ008: { name: "GlobalLeak", severity: "high", pillar: "prototype-leaks" },
+  LAZ009: { name: "PrototypePollution", severity: "high", pillar: "prototype-leaks" },
+  LAZ010: { name: "LooseEqualityCoercion", severity: "low", pillar: "bitwise-types" },
+  LAZ011: { name: "DeprecatedBufferConstructor", severity: "high", pillar: "memory-buffer" },
+  LAZ012: { name: "DynamicEval", severity: "high", pillar: "redos-eval" },
+  LAZ013: { name: "RegexDenialOfService", severity: "high", pillar: "redos-eval" }
+};
+const RULE_IDS = Object.keys(RULE_META);
+const PENALTY = { high: 25, medium: 12, low: 6 };
+const rulesOf = (id) => RULE_IDS.filter((r) => RULE_META[r].pillar === id);
+const PILLARS = [
+  { id: "memory-buffer", label: "Memory & Buffer", rules: rulesOf("memory-buffer") },
+  { id: "prototype-leaks", label: "Prototype & Leaks", rules: rulesOf("prototype-leaks") },
+  { id: "redos-eval", label: "ReDoS & Eval", rules: rulesOf("redos-eval") },
+  { id: "bitwise-types", label: "Bitwise & Types", rules: rulesOf("bitwise-types") }
+];
+const BITWISE = /* @__PURE__ */ new Set(["|", "&", "^", "~", "<<", ">>", ">>>", "|=", "&=", "^=", "<<=", ">>=", ">>>="]);
+const CALLBACK_NAMES = /* @__PURE__ */ new Set(["cb", "callback", "done"]);
+const ERROR_FIRST_ARGS = /* @__PURE__ */ new Set(["null", "err", "error", "new"]);
+const isHookRule = (r) => RULE_IDS.includes(r);
+function hookRules(code) {
+  const verdict = evaluateGate({ tool_name: "Write", tool_input: { path: "specimen.js", content: code } }, { event: "PreToolUse" });
+  return verdict.findings.map((f) => f.rule).filter(isHookRule);
+}
+function unparseable(all) {
+  if (all.some((t) => t.unterminated === true)) return true;
+  const pairs = { ")": "(", "]": "[", "}": "{" };
+  const stack = [];
+  for (const t of all) {
+    if (t.type !== "punct") continue;
+    if (t.text === "(" || t.text === "[" || t.text === "{") stack.push(t.text);
+    else if (pairs[t.text] !== void 0 && stack.pop() !== pairs[t.text]) return true;
+  }
+  return stack.length > 0;
+}
+function tokenRules(code) {
+  const all = tokenize(code);
+  const s = significant(all);
+  const found = /* @__PURE__ */ new Set();
+  s.forEach((t, k) => {
+    const prev = s[k - 1]?.text;
+    const next = s[k + 1]?.text;
+    if (t.type === "punct" && BITWISE.has(t.text)) found.add("LAZ001");
+    if (CALLBACK_NAMES.has(t.text) && prev !== "." && next === "(" && ERROR_FIRST_ARGS.has(s[k + 2]?.text ?? "")) found.add("LAZ002");
+    if (t.text === "prototype" && prev === ".") found.add("LAZ003");
+    if (t.text === "create" && prev === "." && s[k - 2]?.text === "Object") found.add("LAZ003");
+    if (t.text === "var" && t.type === "keyword") found.add("LAZ004");
+    if (t.text === "arguments" && prev !== ".") found.add("LAZ004");
+    if (t.text === "require" && prev !== "." && next === "(") {
+      const arg = s[k + 2];
+      if (arg?.type === "string" && /^["'`]\.{1,2}\//.test(arg.text)) found.add("LAZ005");
+    }
+    if (t.text === "Promise" && prev === "new") found.add("LAZ007");
+    if (t.text === "then" && prev === "." && next === "(") found.add("LAZ007");
+    if (t.type === "punct" && (t.text === "==" || t.text === "!=")) found.add("LAZ010");
+  });
+  if (unparseable(all)) found.add("LAZ006");
+  return [...found];
+}
+function detectRules(code) {
+  const hits = /* @__PURE__ */ new Set([...hookRules(code), ...tokenRules(code)]);
+  return RULE_IDS.filter((r) => hits.has(r));
+}
+function scoreOf(rules) {
+  let score = 100;
+  for (const r of new Set(rules)) score -= PENALTY[RULE_META[r].severity];
+  return Math.max(0, score);
+}
+const RULE_RANGE = "LAZ001–LAZ013";
+function ruleIdsIn(text) {
+  const named = new Set(text.match(/\bLAZ\d{3}\b/g) ?? []);
+  return RULE_IDS.filter((r) => named.has(r));
+}
+function shieldOf(input) {
+  const beforeRules = detectRules(input.legacyCode);
+  const { report } = input;
+  const mode = report === null ? "legacy" : report.success ? "verified" : "unproven";
+  const afterRules = mode === "verified" && report !== null ? detectRules(report.modernCode).filter((r) => r !== "LAZ001") : null;
+  const lit = afterRules ?? beforeRules;
+  const pillars = PILLARS.map((p) => {
+    const firing = p.rules.filter((r) => lit.includes(r));
+    const state = firing.some((r) => RULE_META[r].severity === "high") ? "risk" : firing.length > 0 ? "warn" : "clear";
+    const fixed = mode === "verified" && firing.length === 0 && p.rules.some((r) => beforeRules.includes(r));
+    return { id: p.id, label: p.label, rules: p.rules, firing, state, word: state === "risk" ? "CRITICAL" : state === "warn" ? "WARNING" : "CLEAR", fixed };
+  });
+  return { mode, beforeRules, afterRules, beforeScore: scoreOf(beforeRules), afterScore: afterRules === null ? null : scoreOf(afterRules), pillars };
+}
+const CARD_CLASS = "mb-6 lz-card";
+const CARD_PLAIN = "lz-card";
+const THEME_CSS = `
+.lz-root{--lz-bg:#070b14;--lz-s1:#0d1424;--lz-s2:#121a2e;--lz-line:rgba(148,163,184,.16);--lz-spec:rgba(255,255,255,.07);--lz-text:#e5e7eb;--lz-muted:#94a3b8;--lz-violet:#8b5cf6;--lz-emerald:#10b981;--lz-amber:#f59e0b;--lz-crimson:#ef4444;--lz-sans:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;--lz-mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;font-family:var(--lz-sans)}
+.lz-root .font-mono,.lz-root pre,.lz-root code{font-family:var(--lz-mono)}
+.lz-root .lz-card{background:linear-gradient(180deg,var(--lz-s2) 0%,var(--lz-s1) 100%);border:1px solid var(--lz-line);border-radius:12px;box-shadow:inset 0 1px 0 var(--lz-spec),0 1px 2px rgba(0,0,0,.5),0 12px 28px -16px rgba(0,0,0,.7)}
+.lz-root .lz-header{display:flex;flex-wrap:wrap;align-items:center;gap:16px;margin:4px 0 18px;padding:14px 18px;background:linear-gradient(135deg,rgba(139,92,246,.14) 0%,rgba(16,185,129,.08) 100%),var(--lz-s1);border:1px solid var(--lz-line);border-radius:14px;box-shadow:inset 0 1px 0 var(--lz-spec),0 14px 32px -18px rgba(0,0,0,.8)}
+.lz-root .lz-crest{flex:0 0 auto;display:block;filter:drop-shadow(0 4px 10px rgba(139,92,246,.35))}
+.lz-root .lz-brand{flex:1 1 260px;min-width:0}
+.lz-root .lz-brand-name{font-size:18px;font-weight:700;letter-spacing:.2px;color:var(--lz-text)}
+.lz-root .lz-brand-sub{margin-top:2px;font-size:12px;color:var(--lz-muted)}
+.lz-root .lz-pills{display:flex;flex-wrap:wrap;gap:8px}
+.lz-root .lz-pill{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:999px;border:1px solid var(--lz-line);background:rgba(7,11,20,.7);box-shadow:inset 0 1px 0 var(--lz-spec);font-family:var(--lz-mono);font-size:11px;font-weight:600;color:#cbd5e1;white-space:nowrap}
+.lz-root .lz-pill[data-tone="violet"]{border-color:rgba(139,92,246,.55);color:#ddd6fe}
+.lz-root .lz-pill[data-tone="emerald"]{border-color:rgba(16,185,129,.55);color:#a7f3d0}
+.lz-root .lz-pill[data-tone="crimson"]{border-color:rgba(239,68,68,.55);color:#fecaca}
+.lz-root .lz-dot{width:6px;height:6px;border-radius:50%;background:currentColor}
+.lz-root .lz-security{display:grid;grid-template-columns:minmax(190px,230px) minmax(0,1fr);gap:18px;align-items:center}
+.lz-root .lz-gauge-box{display:grid;justify-items:center;gap:6px}
+.lz-root .lz-gauge-flow{display:flex;flex-direction:column;align-items:center;gap:2px;font-family:var(--lz-mono);font-size:11px;color:var(--lz-muted)}
+.lz-root .lz-gauge-flow b{color:var(--lz-text)}
+.lz-root .lz-shield{display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(170px,1fr))}
+.lz-root .lz-pillar{position:relative;padding:10px 12px;border-radius:10px;border:1px solid var(--lz-line);background:linear-gradient(180deg,rgba(255,255,255,.03),rgba(255,255,255,0)),var(--lz-bg);box-shadow:inset 0 1px 0 var(--lz-spec)}
+.lz-root .lz-pillar svg{display:block}
+.lz-root .lz-pillar-head{display:flex;align-items:center;gap:8px;font-size:12px;font-weight:700;color:var(--lz-text)}
+.lz-root .lz-pillar-word{margin-top:6px;font-family:var(--lz-mono);font-size:12px;font-weight:700;letter-spacing:.8px}
+.lz-root .lz-pillar-rules{display:flex;flex-wrap:wrap;gap:4px;margin-top:6px}
+.lz-root .lz-pillar-note{margin-top:4px;font-size:11px;color:var(--lz-muted)}
+.lz-root .lz-pillar[data-state="clear"]{border-color:rgba(16,185,129,.45)}
+.lz-root .lz-pillar[data-state="clear"] .lz-pillar-word{color:var(--lz-emerald)}
+.lz-root .lz-pillar[data-state="warn"]{border-color:rgba(245,158,11,.6);box-shadow:inset 0 1px 0 var(--lz-spec),0 0 18px -6px rgba(245,158,11,.55)}
+.lz-root .lz-pillar[data-state="warn"] .lz-pillar-word{color:var(--lz-amber)}
+.lz-root .lz-pillar[data-state="risk"]{border-color:rgba(239,68,68,.65);box-shadow:inset 0 1px 0 var(--lz-spec),0 0 18px -6px rgba(239,68,68,.6)}
+.lz-root .lz-pillar[data-state="risk"] .lz-pillar-word{color:var(--lz-crimson)}
+.lz-root .lz-chip{display:inline-block;padding:1px 7px;border-radius:6px;border:1px solid var(--lz-line);background:rgba(7,11,20,.8);font-family:var(--lz-mono);font-size:10.5px;font-weight:700;color:#cbd5e1}
+.lz-root .lz-chip[data-tone="risk"]{border-color:rgba(239,68,68,.6);color:#fecaca;background:rgba(239,68,68,.12)}
+.lz-root .lz-chip[data-tone="warn"]{border-color:rgba(245,158,11,.6);color:#fde68a;background:rgba(245,158,11,.12)}
+.lz-root .lz-chip[data-tone="clear"]{border-color:rgba(16,185,129,.55);color:#a7f3d0;background:rgba(16,185,129,.12)}
+.lz-root .lz-fineprint{margin-top:10px;font-size:11px;color:var(--lz-muted)}
+.lz-root .lz-compare{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:12px;margin-top:14px}
+.lz-root .lz-codebox{min-width:0;border:1px solid var(--lz-line);border-radius:10px;overflow:hidden;background:#0a0f1c;box-shadow:inset 0 1px 0 var(--lz-spec)}
+.lz-root .lz-codebar{display:flex;align-items:center;gap:8px;padding:6px 10px;border-bottom:1px solid var(--lz-line);background:rgba(255,255,255,.03);font-size:11px;font-weight:700;letter-spacing:.8px;text-transform:uppercase;color:var(--lz-muted)}
+.lz-root .lz-codebar button{margin-left:auto;padding:2px 10px;border-radius:6px;border:1px solid var(--lz-line);background:transparent;color:var(--lz-text);font:inherit;font-size:11px;letter-spacing:0;text-transform:none;cursor:pointer}
+.lz-root .lz-codebar button:hover{border-color:var(--lz-violet)}
+.lz-root .lz-code{margin:0;padding:10px 0;max-height:18rem;overflow:auto;font-size:12px;line-height:1.55;color:#c0caf5;background:transparent;tab-size:2}
+.lz-root .lz-line{display:block;min-height:1.55em;padding:0 12px;white-space:pre;border-left:2px solid transparent}
+.lz-root .lz-line[data-mark="del"]{background:rgba(239,68,68,.12);border-left-color:var(--lz-crimson)}
+.lz-root .lz-line[data-mark="add"]{background:rgba(16,185,129,.12);border-left-color:var(--lz-emerald)}
+.lz-root .tok-comment{color:#565f89;font-style:italic}
+.lz-root .tok-string{color:#9ece6a}
+.lz-root .tok-regex{color:#b4f9f8}
+.lz-root .tok-number,.lz-root .tok-constant{color:#ff9e64}
+.lz-root .tok-keyword{color:#bb9af7}
+.lz-root .tok-function{color:#7aa2f7}
+.lz-root .tok-property{color:#73daca}
+.lz-root .tok-type{color:#2ac3de}
+.lz-root .tok-punct{color:#89ddff}
+.lz-root .tok-other{color:#f7768e}
+.lz-root .lz-timeline{display:flex;flex-wrap:wrap;align-items:stretch;gap:0;margin-top:16px}
+.lz-root .lz-stage{flex:1 1 220px;min-width:0;padding:10px 12px;border:1px solid var(--lz-line);border-radius:10px;background:var(--lz-bg);box-shadow:inset 0 1px 0 var(--lz-spec);font-size:12px}
+.lz-root .lz-stage-head{display:flex;align-items:center;gap:10px;margin-bottom:6px}
+.lz-root .lz-node{flex:0 0 auto;display:block;overflow:visible}
+.lz-root .lz-node-halo{transform-origin:center;transform-box:fill-box}
+.lz-root .lz-stage[data-status="running"] .lz-node-halo{animation:lz-pulse 1.4s ease-in-out infinite}
+.lz-root .lz-link{flex:0 0 40px;align-self:center;display:block}
+.lz-root .lz-stage-status{margin-left:auto;font-family:var(--lz-mono);font-size:11px;font-weight:700}
+.lz-root .lz-exit{display:inline-flex;align-items:center;padding:2px 10px;border-radius:6px;font-family:var(--lz-mono);font-size:11px;font-weight:800;letter-spacing:.8px;border:1px solid}
+.lz-root .lz-exit[data-exit="2"]{color:#fff;background:rgba(239,68,68,.9);border-color:#fca5a5;box-shadow:0 0 14px -4px rgba(239,68,68,.8)}
+.lz-root .lz-exit[data-exit="0"]{color:#022c22;background:rgba(16,185,129,.95);border-color:#6ee7b7;box-shadow:0 0 14px -4px rgba(16,185,129,.8)}
+.lz-root .lz-hook-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.lz-root .lz-hook-row b{min-width:132px}
+@keyframes lz-pulse{0%,100%{opacity:.35;transform:scale(1)}50%{opacity:.9;transform:scale(1.25)}}
+@media (max-width:900px){.lz-root .lz-security{grid-template-columns:1fr}.lz-root .lz-link{display:none}.lz-root .lz-stage{margin-bottom:8px}}
+@media (prefers-reduced-motion:reduce){.lz-root .lz-stage[data-status="running"] .lz-node-halo{animation:none}}
+`;
+function el(tag, attrs = {}, ...children) {
+  return { tag, attrs, children };
+}
+function reactAttrName(name) {
+  if (name === "class") return "className";
+  if (/^(data|aria)-/.test(name)) return name;
+  return name.replace(/-([a-z])/g, (_m, c) => c.toUpperCase());
+}
+const PALETTE = {
+  slate950: "#070b14",
+  slate700: "#1f2937",
+  violet: "#8b5cf6",
+  violetSoft: "#c4b5fd",
+  emerald: "#10b981",
+  emeraldSoft: "#6ee7b7",
+  amber: "#f59e0b",
+  crimson: "#ef4444",
+  text: "#e5e7eb",
+  muted: "#94a3b8"
+};
+const CREST_TITLE = "Lazarus Brand Crest";
+const SHIELD = "M32 3 L57 11 V32 C57 46 46 56 32 61 C18 56 7 46 7 32 V11 Z";
+const WING_L = "M30 24 C22 22 15 26 11 34 C17 31 22 32 26 36 C22 36 19 38 17 42 C23 40 27 41 30 46 Z";
+const WING_R = "M34 24 C42 22 49 26 53 34 C47 31 42 32 38 36 C42 36 45 38 47 42 C41 40 37 41 34 46 Z";
+function crestNode(size = 44, idPrefix = "lz-crest") {
+  const bg = `${idPrefix}-bg`;
+  const ring = `${idPrefix}-ring`;
+  const bird = `${idPrefix}-bird`;
+  return el(
+    "svg",
+    { viewBox: "0 0 64 64", width: size, height: size, role: "img", "aria-label": CREST_TITLE, "data-crest": "lazarus" },
+    el("title", {}, CREST_TITLE),
+    el(
+      "defs",
+      {},
+      el("linearGradient", { id: bg, x1: 0, y1: 0, x2: 0, y2: 1 }, el("stop", { offset: 0, "stop-color": "#151d33" }), el("stop", { offset: 1, "stop-color": PALETTE.slate950 })),
+      el("linearGradient", { id: ring, x1: 0, y1: 0, x2: 1, y2: 1 }, el("stop", { offset: 0, "stop-color": PALETTE.violet }), el("stop", { offset: 1, "stop-color": PALETTE.emerald })),
+      el("linearGradient", { id: bird, x1: 0, y1: 0, x2: 0, y2: 1 }, el("stop", { offset: 0, "stop-color": PALETTE.violetSoft }), el("stop", { offset: 1, "stop-color": PALETTE.emerald }))
+    ),
+    el("path", { d: SHIELD, fill: `url(#${bg})`, stroke: `url(#${ring})`, "stroke-width": 2, "stroke-linejoin": "round" }),
+    el("path", { d: "M32 6.5 L54 13.4 V32 C54 44 44.6 53 32 57.5", fill: "none", stroke: "#ffffff", "stroke-opacity": 0.1, "stroke-width": 1 }),
+    el("path", { d: WING_L, fill: `url(#${bird})`, "fill-opacity": 0.92 }),
+    el("path", { d: WING_R, fill: `url(#${bird})`, "fill-opacity": 0.92 }),
+    el("path", { d: "M32 14 L35.2 22 L32 46 L28.8 22 Z", fill: PALETTE.text }),
+    el("path", { d: "M32 46 L28 55 M32 46 L32 57 M32 46 L36 55", fill: "none", stroke: PALETTE.emerald, "stroke-width": 1.6, "stroke-linecap": "round" }),
+    el("path", { d: "M17 42 H12 M47 42 H52 M20 33 H15 V29 M44 33 H49 V29", fill: "none", stroke: PALETTE.emeraldSoft, "stroke-width": 1, "stroke-linecap": "round", "stroke-linejoin": "round" }),
+    el("circle", { cx: 12, cy: 42, r: 1.5, fill: PALETTE.emerald }),
+    el("circle", { cx: 52, cy: 42, r: 1.5, fill: PALETTE.emerald }),
+    el("circle", { cx: 15, cy: 29, r: 1.5, fill: PALETTE.violetSoft }),
+    el("circle", { cx: 49, cy: 29, r: 1.5, fill: PALETTE.violetSoft }),
+    el("circle", { cx: 32, cy: 19, r: 1.4, fill: PALETTE.slate950 })
+  );
+}
+function scoreBand(score) {
+  return score >= 90 ? "clear" : score >= 70 ? "warn" : "risk";
+}
+const BAND_COLOR = { clear: PALETTE.emerald, warn: PALETTE.amber, risk: PALETTE.crimson };
+const GAUGE_SWEEP_DEG = 270;
+const GAUGE_RADII = { after: 50, before: 38 };
+const clampScore = (n) => Number.isFinite(n) ? Math.min(100, Math.max(0, n)) : 0;
+const fmt = (n) => String(Math.round(n * 100) / 100);
+function arcDash(r, score) {
+  const circumference = 2 * Math.PI * r;
+  const length = circumference * (GAUGE_SWEEP_DEG / 360) * (clampScore(score) / 100);
+  return { dash: `${fmt(length)} ${fmt(circumference)}`, length, circumference };
+}
+function gaugeNode(view, size = 168) {
+  const before = clampScore(view.before);
+  const after = view.after === null ? null : clampScore(view.after);
+  const shown = after ?? before;
+  const color = BAND_COLOR[scoreBand(shown)];
+  const arc = (r, score, width, stroke, opacity, kind) => el("circle", {
+    cx: 60,
+    cy: 60,
+    r,
+    fill: "none",
+    stroke,
+    "stroke-width": width,
+    "stroke-linecap": "round",
+    "stroke-dasharray": arcDash(r, score).dash,
+    "stroke-opacity": opacity,
+    transform: "rotate(135 60 60)",
+    "data-arc": kind
+  });
+  const track = (r, width) => el("circle", { cx: 60, cy: 60, r, fill: "none", stroke: PALETTE.slate700, "stroke-width": width, "stroke-linecap": "round", "stroke-dasharray": arcDash(r, 100).dash, "stroke-opacity": 0.7, transform: "rotate(135 60 60)" });
+  const label = after === null ? `Security score: legacy risk ${fmt(before)} of 100, not resurrected yet` : `Security score: legacy risk ${fmt(before)} to resurrected ${fmt(after)} of 100${view.verified ? ", verified" : ", parity not proven"}`;
+  return el(
+    "svg",
+    { viewBox: "0 0 120 120", width: size, height: size, role: "img", "aria-label": label, "data-gauge": "radial", "data-before": fmt(before), "data-after": after === null ? "none" : fmt(after) },
+    el("title", {}, label),
+    track(GAUGE_RADII.after, 9),
+    track(GAUGE_RADII.before, 6),
+    before > 0 ? arc(GAUGE_RADII.before, before, 6, BAND_COLOR[scoreBand(before)], 0.55, "before") : el("g", {}),
+    after !== null && after > 0 ? arc(GAUGE_RADII.after, after, 9, BAND_COLOR[scoreBand(after)], 1, "after") : el("g", {}),
+    el("text", { x: 60, y: 62, "text-anchor": "middle", "font-size": 26, "font-weight": 700, fill: color, class: "lz-gauge-num" }, fmt(shown)),
+    el("text", { x: 60, y: 76, "text-anchor": "middle", "font-size": 7, fill: PALETTE.muted, class: "lz-gauge-cap" }, after === null ? "LEGACY RISK" : view.verified ? "VERIFIED" : "NOT PROVEN")
+  );
+}
+const STATE_COLOR = { clear: PALETTE.emerald, warn: PALETTE.amber, risk: PALETTE.crimson };
+const STATUS_COLOR = { pending: "#6b7280", running: PALETTE.violet, done: PALETTE.emerald, warn: PALETTE.amber, failed: PALETTE.crimson };
+const SHIELD_24 = "M12 2 L21 5 V12 C21 17 17 21 12 22 C7 21 3 17 3 12 V5 Z";
+function pillarIconNode(id, state) {
+  const c = STATE_COLOR[state];
+  const stroke = { fill: "none", stroke: c, "stroke-width": 1.6, "stroke-linecap": "round", "stroke-linejoin": "round" };
+  const glyph = id === "memory-buffer" ? [el("path", { d: "M8 9.5 H16 M8 12.5 H16 M8 15.5 H13", ...stroke })] : id === "prototype-leaks" ? [el("path", { d: "M9 9 L12 12 L15 9 M12 12 V16", ...stroke }), el("circle", { cx: 9, cy: 9, r: 1.2, fill: c }), el("circle", { cx: 15, cy: 9, r: 1.2, fill: c }), el("circle", { cx: 12, cy: 16, r: 1.2, fill: c })] : id === "redos-eval" ? [el("path", { d: "M15.5 10.5 A3.8 3.8 0 1 0 15.8 14", ...stroke }), el("path", { d: "M15.8 8.2 V10.8 H13.2", ...stroke })] : [el("text", { x: 12, y: 15, "text-anchor": "middle", "font-size": 7.5, "font-weight": 700, fill: c, "font-family": "ui-monospace,Consolas,monospace" }, "01")];
+  return el("svg", { viewBox: "0 0 24 24", width: 24, height: 24, "aria-hidden": "true", "data-pillar-icon": id }, el("path", { d: SHIELD_24, fill: c, "fill-opacity": 0.12, stroke: c, "stroke-width": 1.4, "stroke-linejoin": "round" }), ...glyph);
+}
+function stageNodeNode(index, status) {
+  const c = STATUS_COLOR[status];
+  const mark = status === "done" ? el("path", { d: "M9.5 14.5 L12.5 17.5 L18.5 10.5", fill: "none", stroke: c, "stroke-width": 2, "stroke-linecap": "round", "stroke-linejoin": "round" }) : status === "failed" ? el("path", { d: "M10 10 L18 18 M18 10 L10 18", fill: "none", stroke: c, "stroke-width": 2, "stroke-linecap": "round" }) : el("text", { x: 14, y: 18, "text-anchor": "middle", "font-size": 11, "font-weight": 700, fill: c }, status === "warn" ? "!" : String(index + 1));
+  return el(
+    "svg",
+    { viewBox: "0 0 28 28", width: 28, height: 28, class: "lz-node", "aria-hidden": "true", "data-node-status": status },
+    el("circle", { cx: 14, cy: 14, r: 13, fill: c, "fill-opacity": status === "pending" ? 0.1 : 0.22, class: "lz-node-halo" }),
+    el("circle", { cx: 14, cy: 14, r: 9.5, fill: "#070b14", stroke: c, "stroke-width": 1.6 }),
+    mark
+  );
+}
+function stageLinkNode(from) {
+  const c = STATUS_COLOR[from];
+  return el(
+    "svg",
+    { viewBox: "0 0 40 24", width: 40, height: 24, class: "lz-link", "aria-hidden": "true", "data-link-from": from },
+    el("path", { d: "M3 12 H29", fill: "none", stroke: c, "stroke-width": 2, "stroke-linecap": "round", ...from === "done" ? {} : { "stroke-dasharray": "3 4" } }),
+    el("path", { d: "M27 6 L36 12 L27 18 Z", fill: c, "fill-opacity": from === "pending" ? 0.5 : 1 })
+  );
+}
+const DOT$1 = "·";
+const ARROW = "→";
+function renderNode(node, key) {
+  if (typeof node === "string") return node;
+  const props = { key };
+  for (const [name, value] of Object.entries(node.attrs)) props[reactAttrName(name)] = value;
+  return createElement(node.tag, props, ...node.children.map((c, i) => renderNode(c, i)));
+}
+function SvgView({ tree }) {
+  return /* @__PURE__ */ jsx(Fragment, { children: renderNode(tree, 0) });
+}
+function ThemeStyle() {
+  return /* @__PURE__ */ jsx("style", { "data-lazarus-theme": "v29", children: THEME_CSS });
+}
+function ThemeRoot({ children }) {
+  return /* @__PURE__ */ jsxs("div", { className: "lz-root", children: [
+    /* @__PURE__ */ jsx(ThemeStyle, {}),
+    children
+  ] });
+}
+function MissionHeader({ specimens }) {
+  return /* @__PURE__ */ jsxs("header", { className: "lz-header", "data-testid": "mission-header", children: [
+    /* @__PURE__ */ jsx("span", { className: "lz-crest", "data-testid": "brand-crest", children: /* @__PURE__ */ jsx(SvgView, { tree: crestNode(52) }) }),
+    /* @__PURE__ */ jsxs("div", { className: "lz-brand", children: [
+      /* @__PURE__ */ jsxs("div", { className: "lz-brand-name", children: [
+        "Lazarus Kiro Crew ",
+        DOT$1,
+        " Mission Control"
+      ] }),
+      /* @__PURE__ */ jsx("div", { className: "lz-brand-sub", children: "Three agents resurrect legacy JavaScript. A fail-closed hook and a signed ledger prove it." })
+    ] }),
+    /* @__PURE__ */ jsxs("div", { className: "lz-pills", "data-testid": "header-pills", children: [
+      /* @__PURE__ */ jsxs("span", { className: "lz-pill", "data-tone": "violet", children: [
+        /* @__PURE__ */ jsx("span", { className: "lz-dot" }),
+        specimens,
+        " Specimens"
+      ] }),
+      /* @__PURE__ */ jsx("span", { className: "lz-pill", "data-tone": "emerald", children: RULE_RANGE }),
+      /* @__PURE__ */ jsx("span", { className: "lz-pill", "data-tone": "crimson", children: "Fail-Closed PreToolUse" }),
+      /* @__PURE__ */ jsx("span", { className: "lz-pill", "data-tone": "emerald", children: "Ed25519 Signed" })
+    ] })
+  ] });
+}
+function RuleChip({ rule, tone }) {
+  return /* @__PURE__ */ jsx("span", { className: "lz-chip", "data-tone": tone, "data-rule": rule, title: `${rule} ${RULE_META[rule].name}`, children: rule });
+}
+function SecurityPanel({ view }) {
+  const gauge = gaugeNode({ before: view.beforeScore, after: view.afterScore, verified: view.mode === "verified" });
+  const afterText = view.afterScore !== null ? String(view.afterScore) : view.mode === "unproven" ? "not proven" : "pending";
+  return /* @__PURE__ */ jsxs("div", { "data-testid": "security-panel", "data-mode": view.mode, children: [
+    /* @__PURE__ */ jsxs("div", { className: "lz-security", children: [
+      /* @__PURE__ */ jsxs("div", { className: "lz-gauge-box", "data-testid": "security-gauge", children: [
+        /* @__PURE__ */ jsx(SvgView, { tree: gauge }),
+        /* @__PURE__ */ jsxs("div", { className: "lz-gauge-flow", children: [
+          /* @__PURE__ */ jsxs("span", { children: [
+            "Legacy Risk ",
+            /* @__PURE__ */ jsx("b", { children: view.beforeScore })
+          ] }),
+          /* @__PURE__ */ jsx("span", { "aria-hidden": "true", children: ARROW }),
+          /* @__PURE__ */ jsxs("span", { children: [
+            "Resurrected Verified ",
+            /* @__PURE__ */ jsx("b", { children: afterText })
+          ] })
+        ] })
+      ] }),
+      /* @__PURE__ */ jsx("div", { className: "lz-shield", "data-testid": "shield-strip", children: view.pillars.map((p) => /* @__PURE__ */ jsxs("div", { className: "lz-pillar", "data-pillar": p.id, "data-state": p.state, "data-fixed": p.fixed ? "true" : "false", children: [
+        /* @__PURE__ */ jsxs("div", { className: "lz-pillar-head", children: [
+          /* @__PURE__ */ jsx(SvgView, { tree: pillarIconNode(p.id, p.state) }),
+          /* @__PURE__ */ jsx("span", { children: p.label })
+        ] }),
+        /* @__PURE__ */ jsx("div", { className: "lz-pillar-word", style: { color: STATE_COLOR[p.state] }, children: p.word }),
+        /* @__PURE__ */ jsxs("div", { className: "lz-pillar-rules", children: [
+          p.firing.map((r) => /* @__PURE__ */ jsx(RuleChip, { rule: r, tone: RULE_META[r].severity === "high" ? "risk" : "warn" }, r)),
+          p.fixed && view.beforeRules.filter((r) => p.rules.includes(r)).map((r) => /* @__PURE__ */ jsx(RuleChip, { rule: r, tone: "clear" }, r))
+        ] }),
+        /* @__PURE__ */ jsx("div", { className: "lz-pillar-note", children: p.fixed ? "fixed by the verified rewrite" : p.firing.length > 0 ? "fires on this code" : p.rules.join(` ${DOT$1} `) })
+      ] }, p.id)) })
+    ] }),
+    /* @__PURE__ */ jsxs("p", { className: "lz-fineprint", children: [
+      "Local static heuristic over ",
+      RULE_RANGE,
+      ": 100 minus 25 per high, 12 per medium and 6 per low rule that fires. It is not a Studio metric.",
+      view.mode === "legacy" && " Verify live to score the resurrected code.",
+      view.mode === "unproven" && " Parity is not proven, so the strip keeps the legacy state."
+    ] })
+  ] });
+}
+function CodeView({ code, label, testId, marks }) {
+  const lines = useMemo(() => highlightLines(code), [code]);
+  const [copied, setCopied] = useState("");
+  function copy() {
+    const clip2 = globalThis.navigator?.clipboard;
+    if (clip2 === void 0) {
+      setCopied("Clipboard unavailable");
+      return;
+    }
+    clip2.writeText(code).then(
+      () => setCopied("Copied"),
+      () => setCopied("Copy blocked")
+    );
+  }
+  return /* @__PURE__ */ jsxs("div", { className: "lz-codebox", "data-testid": testId, children: [
+    /* @__PURE__ */ jsxs("div", { className: "lz-codebar", children: [
+      /* @__PURE__ */ jsx("span", { children: label }),
+      copied !== "" && /* @__PURE__ */ jsx("span", { role: "status", children: copied }),
+      /* @__PURE__ */ jsx("button", { type: "button", onClick: copy, "aria-label": `Copy ${label} code`, children: "Copy" })
+    ] }),
+    /* @__PURE__ */ jsx("pre", { className: "lz-code", tabIndex: 0, "aria-label": `${label} code`, children: lines.map((line, i) => /* @__PURE__ */ jsxs("span", { className: "lz-line", "data-mark": marks?.[i] ?? "same", children: [
+      line.tokens.map((t, j) => {
+        const cls = tokenClass(t.type);
+        return cls === void 0 ? /* @__PURE__ */ jsx(Fragment, { children: t.text }, j) : /* @__PURE__ */ jsx("span", { className: cls, children: t.text }, j);
+      }),
+      i < lines.length - 1 ? "\n" : ""
+    ] }, i)) })
+  ] });
+}
+function CodeCompare({ before, after }) {
+  const diff = useMemo(() => after === null ? null : diffLines(before, after), [before, after]);
+  return /* @__PURE__ */ jsxs("div", { className: "lz-compare", "data-testid": "code-compare", children: [
+    /* @__PURE__ */ jsx(CodeView, { code: before, label: "Before: legacy ES5", testId: "code-before", ...diff !== null && !diff.skipped ? { marks: diff.before } : {} }),
+    after !== null ? /* @__PURE__ */ jsx(CodeView, { code: after, label: "After: resurrected ES2022", testId: "code-after", ...diff !== null && !diff.skipped ? { marks: diff.after } : {} }) : /* @__PURE__ */ jsxs("div", { className: "lz-codebox", "data-testid": "code-after-empty", children: [
+      /* @__PURE__ */ jsx("div", { className: "lz-codebar", children: /* @__PURE__ */ jsx("span", { children: "After: resurrected ES2022" }) }),
+      /* @__PURE__ */ jsx("p", { className: "lz-fineprint", style: { padding: "0 12px 12px" }, children: "Verify the specimen live to see the resurrected code here." })
+    ] })
+  ] });
+}
+const STATUS_TEXT = { pending: "pending", running: "running", done: "done", warn: "needs attention", failed: "failed" };
+function HandoffTimeline({ stages }) {
+  return /* @__PURE__ */ jsx("div", { className: "lz-timeline", "data-testid": "handoff", "aria-label": "Agent handoff", children: stages.map((st, i) => /* @__PURE__ */ jsxs(Fragment, { children: [
+    /* @__PURE__ */ jsxs("div", { className: "lz-stage", style: { borderColor: STATUS_COLOR[st.status] }, "data-stage": st.id, "data-status": st.status, children: [
+      /* @__PURE__ */ jsxs("div", { className: "lz-stage-head", children: [
+        /* @__PURE__ */ jsx(SvgView, { tree: stageNodeNode(i, st.status) }),
+        /* @__PURE__ */ jsx("b", { children: st.label }),
+        /* @__PURE__ */ jsx("span", { className: "lz-stage-status", style: { color: STATUS_COLOR[st.status] }, children: STATUS_TEXT[st.status] })
+      ] }),
+      /* @__PURE__ */ jsx("ul", { className: "space-y-0.5 text-muted", children: st.facts.map((f) => /* @__PURE__ */ jsx("li", { children: f }, f)) })
+    ] }),
+    i < stages.length - 1 && /* @__PURE__ */ jsx(SvgView, { tree: stageLinkNode(st.status) })
+  ] }, st.id)) });
+}
+function ExitBadge({ exit }) {
+  return /* @__PURE__ */ jsxs("span", { className: "lz-exit", "data-exit": String(exit), children: [
+    "EXIT ",
+    exit,
+    " ",
+    DOT$1,
+    " ",
+    exit === 2 ? "BLOCKED" : "ALLOWED"
+  ] });
+}
+function RuleChips({ reasons }) {
+  const ids = ruleIdsIn(reasons.join(" "));
+  return /* @__PURE__ */ jsx(Fragment$1, { children: ids.map((r) => /* @__PURE__ */ jsx(RuleChip, { rule: r, tone: RULE_META[r].severity === "high" ? "risk" : "warn" }, r)) });
+}
+function HookResultRow({ testId, label, side: side2 }) {
+  return /* @__PURE__ */ jsxs("div", { className: "lz-hook-row", "data-testid": testId, "data-exit": String(side2.exit), children: [
+    /* @__PURE__ */ jsx("b", { children: label }),
+    /* @__PURE__ */ jsx(ExitBadge, { exit: side2.exit }),
+    /* @__PURE__ */ jsx(RuleChips, { reasons: side2.reasons }),
+    /* @__PURE__ */ jsx("span", { className: "font-mono text-muted", title: "What the hook prints", children: side2.line })
+  ] });
+}
 const MEMORY_LIMITS = { maxNotes: 20, maxNoteChars: 200 };
 const DEFAULT_MEMORY = { minBranchCoveragePct: 80, blockDeprecatedBufferCtor: true, blockDynamicEval: true, preserveBitwiseInt32Ops: true, notes: [] };
 const isRecord$1 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -1734,6 +2477,7 @@ ${code}
       if (!ctl.signal.aborted) setSarif({ state: "error", error: errorText(err) });
     }
   }
+  const shield = useMemo(() => shieldOf({ legacyCode: code, report }), [code, report]);
   const busy = step !== null;
   const stages = handoffOf({ started, busy, reached, error: verifyError, report, naive, perf, cert, tamper, policy: gate ?? void 0 });
   const link = studioLabLink(config.lazarusStudioUrl, { name, code });
@@ -1741,9 +2485,10 @@ ${code}
   const statusDetail = status.state === "ok" ? [typeof status.value["version"] === "string" ? `v${status.value["version"]}` : "", typeof status.value["provider"] === "string" ? status.value["provider"] : ""].filter(Boolean).join(" · ") : status.state === "error" ? status.error : "";
   const cronValue = cron.state === "loading" ? "..." : cron.state === "error" ? "Unavailable" : !cron.value.found ? "Not registered" : cron.value.paused ? "Paused" : "Active";
   const engineValue = health === null ? "Checking..." : health.state === "online" ? "Connected" : health.state === "reachable-no-cors" ? "Reachable" : "Offline";
-  return /* @__PURE__ */ jsxs(Fragment, { children: [
+  return /* @__PURE__ */ jsxs(Fragment$1, { children: [
     /* @__PURE__ */ jsx(PageHeader, { title: "Lazarus Resurrection Crew", subtitle: `Legacy ES5 / CommonJS → ES2022 + strict TypeScript with exact Object.is parity · ${info.name} v${info.version}` }),
-    /* @__PURE__ */ jsxs("div", { className: "px-6 pb-8 overflow-y-auto flex-1 min-h-0", children: [
+    /* @__PURE__ */ jsx("div", { className: "px-6 pb-8 overflow-y-auto flex-1 min-h-0", children: /* @__PURE__ */ jsxs(ThemeRoot, { children: [
+      /* @__PURE__ */ jsx(MissionHeader, { specimens: SPECIMENS.length }),
       /* @__PURE__ */ jsxs("div", { className: "grid gap-3.5 grid-cols-[repeat(auto-fit,minmax(180px,1fr))] mb-6", children: [
         /* @__PURE__ */ jsx(StatCard, { label: "Crew status", value: statusValue, accent: status.state === "ok" }),
         /* @__PURE__ */ jsx(StatCard, { label: "Nightly legacy audit", value: cronValue, accent: cron.state === "ok" && cron.value.found && !cron.value.paused }),
@@ -1756,7 +2501,7 @@ ${code}
         health?.state === "reachable-no-cors" && `Engine: ${config.lazarusStudioUrl} answered, but it sends no CORS headers, so the browser blocks live verification from this page. Dispatch to an agent or open the specimen in the Studio instead. `,
         health?.state === "offline" && `Engine: ${health.error} `
       ] }),
-      /* @__PURE__ */ jsxs(Card, { className: "mb-6", children: [
+      /* @__PURE__ */ jsxs(Card, { className: CARD_CLASS, children: [
         /* @__PURE__ */ jsxs(CardTitle, { children: [
           /* @__PURE__ */ jsx(Zap, { size: 16, className: "inline mr-2" }),
           "Quick Legacy Resurrection Launcher"
@@ -1807,14 +2552,25 @@ ${code}
         report !== null && gate !== null && /* @__PURE__ */ jsx(PolicyBadge, { gate }),
         report !== null && /* @__PURE__ */ jsx(VerifyResult, { report, naive, perf, cert, tamper, onTamper: () => void runTamper() })
       ] }),
-      /* @__PURE__ */ jsxs(Card, { className: "mb-6", children: [
+      /* @__PURE__ */ jsxs(Card, { className: CARD_CLASS, children: [
+        /* @__PURE__ */ jsxs(CardTitle, { children: [
+          /* @__PURE__ */ jsx(ShieldCheck, { size: 16, className: "inline mr-2" }),
+          "Security Score and 4-Pillar Shield"
+        ] }),
+        /* @__PURE__ */ jsx(SecurityPanel, { view: shield })
+      ] }),
+      /* @__PURE__ */ jsxs(Card, { className: CARD_CLASS, children: [
+        /* @__PURE__ */ jsx(CardTitle, { children: "Specimen Code: Before / After" }),
+        /* @__PURE__ */ jsx(CodeCompare, { before: code, after: report !== null && report.modernCode !== "" ? report.modernCode : null })
+      ] }),
+      /* @__PURE__ */ jsxs(Card, { className: CARD_CLASS, children: [
         /* @__PURE__ */ jsx(CardTitle, { children: /* @__PURE__ */ jsxs(Btn, { onClick: () => setSarifOpen((o) => !o), "aria-expanded": sarifOpen, "aria-controls": "sarif-panel", children: [
           sarifOpen ? /* @__PURE__ */ jsx(ChevronDown, { size: 14, className: "inline mr-1" }) : /* @__PURE__ */ jsx(ChevronRight, { size: 14, className: "inline mr-1" }),
           "SARIF 2.1.0 Risk Audit"
         ] }) }),
         sarifOpen && /* @__PURE__ */ jsx(SarifPanel, { id: "sarif-panel", source: sarifSource, onSource: setSarifSource, audit: sarif, onRun: () => void runSarif() })
       ] }),
-      /* @__PURE__ */ jsxs(Card, { className: "mb-6", children: [
+      /* @__PURE__ */ jsxs(Card, { className: CARD_CLASS, children: [
         /* @__PURE__ */ jsxs(CardTitle, { children: [
           /* @__PURE__ */ jsx(ShieldCheck, { size: 16, className: "inline mr-2" }),
           "Crew Guardrail Policies"
@@ -1830,7 +2586,7 @@ ${code}
           }
         )
       ] }),
-      /* @__PURE__ */ jsxs(Card, { className: "mb-6", children: [
+      /* @__PURE__ */ jsxs(Card, { className: CARD_CLASS, children: [
         /* @__PURE__ */ jsx(CardTitle, { children: "Crew Memory (Cross-Session Rules)" }),
         /* @__PURE__ */ jsx(
           MemoryPanel,
@@ -1845,12 +2601,12 @@ ${code}
           }
         )
       ] }),
-      /* @__PURE__ */ jsxs(Card, { className: "mb-6", children: [
+      /* @__PURE__ */ jsxs(Card, { className: CARD_CLASS, children: [
         /* @__PURE__ */ jsx(CardTitle, { children: "Signed Verification Audit Ledger" }),
         /* @__PURE__ */ jsx(LedgerPanel, { entries: ledger, intact: ledgerIntact, note: ledgerNote, onExport: exportLedger, onClear: clearLedger })
       ] }),
       /* @__PURE__ */ jsxs("div", { className: "grid gap-3.5 grid-cols-[repeat(auto-fit,minmax(320px,1fr))]", children: [
-        /* @__PURE__ */ jsxs(Card, { children: [
+        /* @__PURE__ */ jsxs(Card, { className: CARD_PLAIN, children: [
           /* @__PURE__ */ jsx(CardTitle, { children: "Crew roster" }),
           /* @__PURE__ */ jsx("ul", { className: "text-sm space-y-2 mb-4", children: AGENTS.map((a) => /* @__PURE__ */ jsxs("li", { children: [
             /* @__PURE__ */ jsx(Badge, { children: a.name }),
@@ -1867,7 +2623,7 @@ ${code}
             ] })
           ] }, s.name)) })
         ] }),
-        /* @__PURE__ */ jsxs(Card, { children: [
+        /* @__PURE__ */ jsxs(Card, { className: CARD_PLAIN, children: [
           /* @__PURE__ */ jsxs(CardTitle, { children: [
             /* @__PURE__ */ jsx(CalendarClock, { size: 16, className: "inline mr-2" }),
             "Nightly legacy audit"
@@ -1902,7 +2658,7 @@ ${code}
           ] })
         ] })
       ] })
-    ] })
+    ] }) })
   ] });
 }
 const V21_NA = "The Studio sent no V21 metric for this run (async and multi-export specimens, or a Studio older than Lazarus V21).";
@@ -1987,18 +2743,8 @@ function PerfParityBlock({ perf }) {
     ] })
   ] }) });
 }
-const STATUS_COLOR = { pending: "#6b7280", running: "#8b5cf6", done: "#10b981", warn: "#f59e0b", failed: "#ef4444" };
-const STATUS_TEXT = { pending: "pending", running: "running", done: "done", warn: "needs attention", failed: "failed" };
 function HandoffBar({ stages }) {
-  return /* @__PURE__ */ jsx("div", { className: "mt-4 grid gap-2 grid-cols-[repeat(auto-fit,minmax(220px,1fr))]", "data-testid": "handoff", "aria-label": "Agent handoff", children: stages.map((st, i) => /* @__PURE__ */ jsxs("div", { className: "rounded-md border border-border p-3 text-xs", style: { borderColor: STATUS_COLOR[st.status] }, "data-stage": st.id, "data-status": st.status, children: [
-    /* @__PURE__ */ jsxs("div", { className: "flex items-center gap-2 mb-1", children: [
-      /* @__PURE__ */ jsx("span", { "aria-hidden": "true", children: i + 1 }),
-      /* @__PURE__ */ jsx("b", { children: st.label }),
-      /* @__PURE__ */ jsx("span", { style: { color: STATUS_COLOR[st.status] }, children: STATUS_TEXT[st.status] }),
-      i < stages.length - 1 && /* @__PURE__ */ jsx("span", { "aria-hidden": "true", className: "ml-auto text-muted", children: "→" })
-    ] }),
-    /* @__PURE__ */ jsx("ul", { className: "space-y-0.5 text-muted", children: st.facts.map((f) => /* @__PURE__ */ jsx("li", { children: f }, f)) })
-  ] }, st.id)) });
+  return /* @__PURE__ */ jsx(HandoffTimeline, { stages });
 }
 const SEVERITY_COLOR = { high: "#ef4444", medium: "#f59e0b", info: "#8b5cf6" };
 function downloadSarif(audit) {
@@ -2188,7 +2934,7 @@ function VerifyResult({
       "Schema: ",
       JSON.stringify(report.schema)
     ] }),
-    report.modernCode !== "" && /* @__PURE__ */ jsx("pre", { className: "text-xs font-mono overflow-auto max-h-64 rounded-md border border-border p-3", children: report.modernCode })
+    report.modernCode !== "" && /* @__PURE__ */ jsx("p", { className: "text-muted text-xs", children: "The resurrected code is in the Before / After view above." })
   ] });
 }
 const POLICIES = [
@@ -2217,16 +2963,8 @@ function HookGateTester({ hasReport, certPending, result, onTest }) {
     ] }),
     !hasReport && /* @__PURE__ */ jsx("p", { className: "text-muted", children: "Verify the specimen live first: the test needs the resurrected code and its proofs." }),
     result !== null && /* @__PURE__ */ jsxs("div", { className: "space-y-1", "data-testid": "hook-gate-result", children: [
-      /* @__PURE__ */ jsxs("p", { "data-testid": "hook-gate-before", "data-exit": String(result.before.exit), children: [
-        /* @__PURE__ */ jsx("span", { className: "font-bold", children: "Before Resurrection:" }),
-        " ",
-        /* @__PURE__ */ jsx("span", { className: "font-mono", children: result.before.line })
-      ] }),
-      /* @__PURE__ */ jsxs("p", { "data-testid": "hook-gate-after", "data-exit": String(result.after.exit), children: [
-        /* @__PURE__ */ jsx("span", { className: "font-bold", children: "After Resurrection:" }),
-        " ",
-        /* @__PURE__ */ jsx("span", { className: "font-mono", children: result.after.line })
-      ] }),
+      /* @__PURE__ */ jsx(HookResultRow, { testId: "hook-gate-before", label: "Before Resurrection:", side: result.before }),
+      /* @__PURE__ */ jsx(HookResultRow, { testId: "hook-gate-after", label: "After Resurrection:", side: result.after }),
       certPending && /* @__PURE__ */ jsx("p", { className: "text-muted", children: "The Ed25519 check is still running; test again when it finishes." })
     ] })
   ] });
@@ -2292,7 +3030,7 @@ function MemoryPanel({
         ")"
       ] }),
       memory.notes.length === 0 && /* @__PURE__ */ jsx("p", { className: "text-muted", children: "No custom notes yet." }),
-      /* @__PURE__ */ jsx("ul", { className: "space-y-1", children: memory.notes.map((n, i) => /* @__PURE__ */ jsx("li", { className: "flex flex-wrap gap-2 items-center", "data-testid": "memory-note", children: editing === i ? /* @__PURE__ */ jsxs(Fragment, { children: [
+      /* @__PURE__ */ jsx("ul", { className: "space-y-1", children: memory.notes.map((n, i) => /* @__PURE__ */ jsx("li", { className: "flex flex-wrap gap-2 items-center", "data-testid": "memory-note", children: editing === i ? /* @__PURE__ */ jsxs(Fragment$1, { children: [
         /* @__PURE__ */ jsx(Input, { value: editText, onChange: (e) => setEditText(e.target.value), "aria-label": "Edit rule note", maxLength: MEMORY_LIMITS.maxNoteChars }),
         /* @__PURE__ */ jsx(
           Btn,
@@ -2304,7 +3042,7 @@ function MemoryPanel({
           }
         ),
         /* @__PURE__ */ jsx(Btn, { onClick: () => setEditing(null), children: "Cancel" })
-      ] }) : /* @__PURE__ */ jsxs(Fragment, { children: [
+      ] }) : /* @__PURE__ */ jsxs(Fragment$1, { children: [
         /* @__PURE__ */ jsx("span", { className: "flex-1 min-w-0 break-all", children: n }),
         /* @__PURE__ */ jsx(
           Btn,

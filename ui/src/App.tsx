@@ -1,7 +1,7 @@
 import { useAppApi, useAppEvents, useAppInfo, useChatLauncher, useNotify } from "@kirocrew/app-sdk";
 import { Badge, Btn, Card, CardTitle, EmptyState, Input, PageHeader, StatCard } from "@kirocrew/app-sdk/ui";
 import { Activity, CalendarClock, ChevronDown, ChevronRight, Download, Send, ShieldCheck, Zap } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   DEFAULT_POLICY,
   DEFAULT_STUDIO_URL,
@@ -45,13 +45,15 @@ import {
   type PolicyVerdict,
   type SarifAudit,
   type SarifFinding,
-  type StageStatus,
   type StudioHealth,
   type TamperTest,
   type VerifyReport,
   type VerifyStep,
 } from "./lazarus-client.js";
 import { simulateHookGate, type HookGateResult } from "./hook-gate.js";
+import { shieldOf } from "./security-shield.js";
+import { CARD_CLASS, CARD_PLAIN } from "./theme.js";
+import { CodeCompare, HandoffTimeline, HookResultRow, MissionHeader, SecurityPanel, ThemeRoot } from "./visuals.js";
 import {
   DEFAULT_MEMORY,
   MEMORY_LIMITS,
@@ -494,6 +496,7 @@ export default function LazarusCrewPage() {
     }
   }
 
+  const shield = useMemo(() => shieldOf({ legacyCode: code, report }), [code, report]);
   const busy = step !== null;
   const stages = handoffOf({ started, busy, reached, error: verifyError, report, naive, perf, cert, tamper, policy: gate ?? undefined });
   const link = studioLabLink(config.lazarusStudioUrl, { name, code });
@@ -511,6 +514,8 @@ export default function LazarusCrewPage() {
     <>
       <PageHeader title="Lazarus Resurrection Crew" subtitle={`Legacy ES5 / CommonJS → ES2022 + strict TypeScript with exact Object.is parity · ${info.name} v${info.version}`} />
       <div className="px-6 pb-8 overflow-y-auto flex-1 min-h-0">
+        <ThemeRoot>
+        <MissionHeader specimens={SPECIMENS.length} />
         <div className="grid gap-3.5 grid-cols-[repeat(auto-fit,minmax(180px,1fr))] mb-6">
           <StatCard label="Crew status" value={statusValue} accent={status.state === "ok"} />
           <StatCard label="Nightly legacy audit" value={cronValue} accent={cron.state === "ok" && cron.value.found && !cron.value.paused} />
@@ -525,7 +530,7 @@ export default function LazarusCrewPage() {
           {health?.state === "offline" && `Engine: ${health.error} `}
         </p>
 
-        <Card className="mb-6">
+        <Card className={CARD_CLASS}>
           <CardTitle>
             <Zap size={16} className="inline mr-2" />
             Quick Legacy Resurrection Launcher
@@ -587,7 +592,20 @@ export default function LazarusCrewPage() {
           {report !== null && <VerifyResult report={report} naive={naive} perf={perf} cert={cert} tamper={tamper} onTamper={() => void runTamper()} />}
         </Card>
 
-        <Card className="mb-6">
+        <Card className={CARD_CLASS}>
+          <CardTitle>
+            <ShieldCheck size={16} className="inline mr-2" />
+            Security Score and 4-Pillar Shield
+          </CardTitle>
+          <SecurityPanel view={shield} />
+        </Card>
+
+        <Card className={CARD_CLASS}>
+          <CardTitle>Specimen Code: Before / After</CardTitle>
+          <CodeCompare before={code} after={report !== null && report.modernCode !== "" ? report.modernCode : null} />
+        </Card>
+
+        <Card className={CARD_CLASS}>
           <CardTitle>
             <Btn onClick={() => setSarifOpen((o) => !o)} aria-expanded={sarifOpen} aria-controls="sarif-panel">
               {sarifOpen ? <ChevronDown size={14} className="inline mr-1" /> : <ChevronRight size={14} className="inline mr-1" />}
@@ -597,7 +615,7 @@ export default function LazarusCrewPage() {
           {sarifOpen && <SarifPanel id="sarif-panel" source={sarifSource} onSource={setSarifSource} audit={sarif} onRun={() => void runSarif()} />}
         </Card>
 
-        <Card className="mb-6">
+        <Card className={CARD_CLASS}>
           <CardTitle>
             <ShieldCheck size={16} className="inline mr-2" />
             Crew Guardrail Policies
@@ -611,7 +629,7 @@ export default function LazarusCrewPage() {
           />
         </Card>
 
-        <Card className="mb-6">
+        <Card className={CARD_CLASS}>
           <CardTitle>Crew Memory (Cross-Session Rules)</CardTitle>
           <MemoryPanel
             memory={config.memory}
@@ -624,13 +642,13 @@ export default function LazarusCrewPage() {
           />
         </Card>
 
-        <Card className="mb-6">
+        <Card className={CARD_CLASS}>
           <CardTitle>Signed Verification Audit Ledger</CardTitle>
           <LedgerPanel entries={ledger} intact={ledgerIntact} note={ledgerNote} onExport={exportLedger} onClear={clearLedger} />
         </Card>
 
         <div className="grid gap-3.5 grid-cols-[repeat(auto-fit,minmax(320px,1fr))]">
-          <Card>
+          <Card className={CARD_PLAIN}>
             <CardTitle>Crew roster</CardTitle>
             <ul className="text-sm space-y-2 mb-4">
               {AGENTS.map((a) => (
@@ -648,7 +666,7 @@ export default function LazarusCrewPage() {
               ))}
             </ul>
           </Card>
-          <Card>
+          <Card className={CARD_PLAIN}>
             <CardTitle>
               <CalendarClock size={16} className="inline mr-2" />
               Nightly legacy audit
@@ -685,6 +703,7 @@ export default function LazarusCrewPage() {
             </div>
           </Card>
         </div>
+        </ThemeRoot>
       </div>
     </>
   );
@@ -745,29 +764,9 @@ function PerfParityBlock({ perf }: { perf: Extra<PerfParity> }) {
     </div>
   );
 }
-const STATUS_COLOR: Record<StageStatus, string> = { pending: "#6b7280", running: "#8b5cf6", done: "#10b981", warn: "#f59e0b", failed: "#ef4444" };
-const STATUS_TEXT: Record<StageStatus, string> = { pending: "pending", running: "running", done: "done", warn: "needs attention", failed: "failed" };
-/** Archaeologist -> Necromancer -> Exorcist, with the facts each stage produced. */
+/** Archaeologist -> Necromancer -> Exorcist, with the facts each stage produced (SVG connectors and status halos live in visuals.tsx). */
 function HandoffBar({ stages }: { stages: readonly HandoffStage[] }) {
-  return (
-    <div className="mt-4 grid gap-2 grid-cols-[repeat(auto-fit,minmax(220px,1fr))]" data-testid="handoff" aria-label="Agent handoff">
-      {stages.map((st, i) => (
-        <div key={st.id} className="rounded-md border border-border p-3 text-xs" style={{ borderColor: STATUS_COLOR[st.status] }} data-stage={st.id} data-status={st.status}>
-          <div className="flex items-center gap-2 mb-1">
-            <span aria-hidden="true">{i + 1}</span>
-            <b>{st.label}</b>
-            <span style={{ color: STATUS_COLOR[st.status] }}>{STATUS_TEXT[st.status]}</span>
-            {i < stages.length - 1 && <span aria-hidden="true" className="ml-auto text-muted">→</span>}
-          </div>
-          <ul className="space-y-0.5 text-muted">
-            {st.facts.map((f) => (
-              <li key={f}>{f}</li>
-            ))}
-          </ul>
-        </div>
-      ))}
-    </div>
-  );
+  return <HandoffTimeline stages={stages} />;
 }
 const SEVERITY_COLOR: Record<FindingSeverity, string> = { high: "#ef4444", medium: "#f59e0b", info: "#8b5cf6" };
 function downloadSarif(audit: SarifAudit): void {
@@ -944,7 +943,7 @@ function VerifyResult({
       <PurityBlock report={report} />
       <Signature report={report} cert={cert} tamper={tamper} onTamper={onTamper} />
       <p className="text-muted text-xs">Schema: {JSON.stringify(report.schema)}</p>
-      {report.modernCode !== "" && <pre className="text-xs font-mono overflow-auto max-h-64 rounded-md border border-border p-3">{report.modernCode}</pre>}
+      {report.modernCode !== "" && <p className="text-muted text-xs">The resurrected code is in the Before / After view above.</p>}
     </div>
   );
 }
@@ -986,12 +985,8 @@ function HookGateTester({ hasReport, certPending, result, onTest }: { hasReport:
       {!hasReport && <p className="text-muted">Verify the specimen live first: the test needs the resurrected code and its proofs.</p>}
       {result !== null && (
         <div className="space-y-1" data-testid="hook-gate-result">
-          <p data-testid="hook-gate-before" data-exit={String(result.before.exit)}>
-            <span className="font-bold">Before Resurrection:</span> <span className="font-mono">{result.before.line}</span>
-          </p>
-          <p data-testid="hook-gate-after" data-exit={String(result.after.exit)}>
-            <span className="font-bold">After Resurrection:</span> <span className="font-mono">{result.after.line}</span>
-          </p>
+          <HookResultRow testId="hook-gate-before" label="Before Resurrection:" side={result.before} />
+          <HookResultRow testId="hook-gate-after" label="After Resurrection:" side={result.after} />
           {certPending && <p className="text-muted">The Ed25519 check is still running; test again when it finishes.</p>}
         </div>
       )}

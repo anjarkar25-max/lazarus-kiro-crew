@@ -1,3 +1,5 @@
+![Lazarus Kiro Crew: 3 Autonomous Agents, Fail-Closed PreToolUse Hook LAZ001–LAZ013, 10 Specimens, Signed Audit Ledger, Cross-Session Memory](docs/crew-banner.svg)
+
 # Lazarus Resurrection Crew
 
 An installable [Kiro Crew](https://kiro.dev/docs/crew/apps.md) app for
@@ -9,7 +11,19 @@ ES2022 and strict TypeScript, and proves the rewrite is behaviour-preserving:
 
 Live Lazarus Studio: https://lazarus-yf0a.onrender.com
 
-**237 passing tests** (`npm test`), which makes **2,120 combined** with the 1,883 tests of `lazarus` V28 (the `2,106+` tally). `npm run typecheck`: 0 errors.
+**276 passing tests** (`npm test`: the 237 earlier tests plus 39 for the V29 visuals), which makes **2,159 combined** with the 1,883 tests of `lazarus` V28. `npm run typecheck`: 0 errors.
+
+## 30-Second Judge Verification Guide
+1. **Tests and types (about 10 s).** `npm install && (cd ui && npm install)`, then `npm test` (276 passed, 0 failed) and `npm run typecheck` (0 errors).
+2. **Fail-closed hook, offline (about 5 s).** The hook needs no Studio and no network. In PowerShell:
+   ```powershell
+   '{"tool_name":"Write","tool_input":{"path":"a.js","content":"var b = new Buffer(8);"}}' | node hooks/pretooluse-lazarus-gate.mjs   # BLOCKED: LAZ011 ..., exit 2
+   '{"tool_name":"Write","tool_input":{"path":"a.js","content":"const b = Buffer.alloc(8);"}}' | node hooks/pretooluse-lazarus-gate.mjs # allow, exit 0
+   ```
+3. **Dashboard (about 15 s).** `npm run preview`, open <http://localhost:4173>. The header shows the crest and the pills `10 Specimens`, `LAZ001–LAZ013`, `Fail-Closed PreToolUse`, `Ed25519 Signed`. Pick `legacyUnsafeMerge`: the *Prototype & Leaks* pillar lights crimson with a `LAZ009` chip and the gauge shows the legacy score (63). The *Specimen Code: Before / After* card shows the highlighted code.
+4. **Proof (needs the live Studio).** Click *Verify live on Lazarus Studio*. The pillar turns emerald `CLEAR` when the resurrected code no longer trips the rule, the gauge adds the *Resurrected Verified* arc, and *Test PreToolUse Hook* shows `EXIT 2 · BLOCKED` (before) and `EXIT 0 · ALLOWED` (after).
+
+The security score is a local static heuristic over `LAZ001–LAZ013` (100 minus 25 per high, 12 per medium, 6 per low rule). It is not a Studio metric. The Studio's proofs (parity, mutants, purity, Ed25519) are shown as before.
 
 > **Screenshot placeholder:** a capture of the `/apps/lazarus-crew` page goes here (`docs/screenshot.png`).
 <!-- Replace the line above with ![Lazarus Crew dashboard](docs/screenshot.png) once the image is committed. -->
@@ -119,7 +133,8 @@ the live memory, so `legacyBufferPacket` shows `exit 2 · BLOCKED: LAZ011 ...` b
 ### ReDoS sync with Lazarus V28 (LAZ013)
 The PreToolUse hook (`hooks/pretooluse-lazarus-gate.mjs`, policy in `hooks/gate-policy.mjs`) now also blocks catastrophic nested-quantifier regexes (`LAZ013`, `RegexDenialOfService`, CWE-1333) with `exit 2`: regex literals and `RegExp("...")` strings such as `/^([a-z0-9]+)+$/i`, `/(a+)+$/` or `/^(\w+\s?)*$/`. The rule has no Crew Memory flag and always blocks. The Policy Gate also blocks a resurrected export that still contains one. The check is a dependency-free text heuristic; the Lazarus Studio's AST audit stays the authority.
 The **tenth built-in specimen**, `legacyRedosValidator` (the Studio preset of the same name), shows `exit 2 · BLOCKED: LAZ013 ...` before resurrection and `exit 0` after Lazarus rewrites the regex to the linear `/^([a-z0-9]+)$/i`, which answers a 30-character attack string in under 5 ms.
-### Local browser preview (dev only)
+### Visual design (V29)
+The dashboard has a Lazarus Brand Crest header, a radial security gauge with a 4-pillar shield strip (*Memory & Buffer*, *Prototype & Leaks*, *ReDoS & Eval*, *Bitwise & Types*), Tokyo-Night syntax highlighting with a line diff on the Before / After code, and a 3-agent handoff timeline with SVG connectors. The Hook Tester shows `EXIT 2 · BLOCKED` and `EXIT 0 · ALLOWED` badges with `LAZ001`–`LAZ013` rule chips. Everything is inline SVG and one `<style>` element: no new npm dependency, no image, font or CDN URL. The pure parts are `ui/src/{svg-nodes,crest,gauge,glyphs,security-shield,syntax,theme}.ts`; `ui/src/visuals.tsx` renders them. `docs/crew-banner.svg` is the 1200x400 banner above.### Local browser preview (dev only)
 ```bash
 npm install            # react and react-dom are root devDependencies used only by the preview
 cd ui && npm install   # Vite and the type packages
