@@ -11,10 +11,10 @@ ES2022 and strict TypeScript, and proves the rewrite is behaviour-preserving:
 
 Live Lazarus Studio: https://lazarus-yf0a.onrender.com
 
-**276 passing tests** (`npm test`: the 237 earlier tests plus 39 for the V29 visuals), which makes **2,159 combined** with the 1,883 tests of `lazarus` V28. `npm run typecheck`: 0 errors.
+**304 passing tests** (`npm test`: the 237 earlier tests, 39 for the V29 visuals and 28 for the Render deployment), which makes **2,187 combined** with the 1,883 tests of `lazarus` V28. `npm run typecheck`: 0 errors.
 
 ## 30-Second Judge Verification Guide
-1. **Tests and types (about 10 s).** `npm install && (cd ui && npm install)`, then `npm test` (276 passed, 0 failed) and `npm run typecheck` (0 errors).
+1. **Tests and types (about 10 s).** `npm install && (cd ui && npm install)`, then `npm test` (304 passed, 0 failed) and `npm run typecheck` (0 errors).
 2. **Fail-closed hook, offline (about 5 s).** The hook needs no Studio and no network. In PowerShell:
    ```powershell
    '{"tool_name":"Write","tool_input":{"path":"a.js","content":"var b = new Buffer(8);"}}' | node hooks/pretooluse-lazarus-gate.mjs   # BLOCKED: LAZ011 ..., exit 2
@@ -156,6 +156,21 @@ working paths:
 
 Live verification works when the Studio allows the dashboard's origin. That can be a local Studio
 (`http://localhost:3000` with CORS enabled) or a future Studio release with CORS.
+
+### Deploy Mission Control on Render (free tier)
+`render.yaml` is a Blueprint for one free Node web service (`lazarus-kiro-crew`, health check `/health`). Render runs
+`npm install && npm run build:render` (builds `ui/dist/index.mjs` and the hosted page in `ui/web-dist/`), then `npm start`.
+`npm run build:render && npm start` does the same locally (<http://localhost:3001>).
+`scripts/server.mjs` uses only Node built-ins and binds `HOST` (default `0.0.0.0`) and `PORT` (default `3001`).
+- `GET /health` returns `{"status":"ok","app":"lazarus-kiro-crew","specimens":10,"rules":"LAZ001-LAZ013","hookGate":"fail-closed"}`.
+- `GET /` and `/index.html` send `Cache-Control: no-cache, no-store, must-revalidate`; hashed assets are immutable.
+- `POST /api/hook-test` with `{ "event": {...}, "memory": { "blockDynamicEval": true } }` runs the PreToolUse gate. The body is at
+  most 32 KB (`413`), must be a JSON object (`400`), and the evaluation runs in a worker stopped after 5 s (`408`, fail closed).
+  At most 4 run at once (`429`). Nothing is written to disk.
+- `POST /api/scan`, `/api/resurrect` and the other Studio routes are proxied to `LAZARUS_STUDIO_TARGET` (body at most 256 KB), so
+  **Verify live** works from the hosted page.
+- Crew Memory is capped at 20 notes of 200 characters and lives in the page only; reloading restores the default state.
+`npm run preview` is unchanged (dev only, port 4173).
 
 ## Install
 Requires Kiro Crew 0.13.0 or later. The app installs disabled, so enable it afterwards.

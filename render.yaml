@@ -1,0 +1,19 @@
+# Render Blueprint: https://render.com/docs/blueprint-spec
+# One free Node web service. Render sets PORT; scripts/server.mjs binds HOST (0.0.0.0) and PORT.
+services:
+  - type: web
+    name: lazarus-kiro-crew
+    runtime: node
+    plan: free
+    healthCheckPath: /health
+    # Installs root and ui dependencies, builds ui/dist/index.mjs (Kiro Crew bundle) and ui/web-dist (hosted page).
+    buildCommand: npm install && npm run build:render
+    startCommand: npm start
+    envVars:
+      # Render sets NODE_ENV=production, which would skip the dev dependencies the build needs (vite, react, typescript).
+      - key: NPM_CONFIG_INCLUDE
+        value: dev
+      - key: NODE_VERSION
+        value: "22"
+      - key: LAZARUS_STUDIO_TARGET
+        value: https://lazarus-yf0a.onrender.com
