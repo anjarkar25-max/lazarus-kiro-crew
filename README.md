@@ -11,7 +11,7 @@ ES2022 and strict TypeScript, and proves the rewrite is behaviour-preserving:
 
 Live Lazarus Studio: https://lazarus-yf0a.onrender.com
 
-**304 passing tests** (`npm test`: the 237 earlier tests, 39 for the V29 visuals and 28 for the Render deployment), which makes **2,242 combined** with the 1,938 tests of `lazarus` V28. `npm run typecheck`: 0 errors.
+**304 passing tests** (`npm test`: the 237 earlier tests, 39 for the V29 visuals and 28 for the Render deployment), which makes **2,264 combined** with the 1,960 tests of `lazarus` V28. `npm run typecheck`: 0 errors.
 
 ## 30-Second Judge Verification Guide
 1. **Tests and types (about 10 s).** `npm install && (cd ui && npm install)`, then `npm test` (304 passed, 0 failed) and `npm run typecheck` (0 errors).
