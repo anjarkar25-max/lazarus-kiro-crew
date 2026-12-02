@@ -1629,6 +1629,16 @@ const THEME_CSS = `
 .lz-root .lz-exit[data-exit="0"]{color:#022c22;background:rgba(16,185,129,.95);border-color:#6ee7b7;box-shadow:0 0 14px -4px rgba(16,185,129,.8)}
 .lz-root .lz-hook-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
 .lz-root .lz-hook-row b{min-width:132px}
+.lz-root .lz-handoff{display:grid;gap:10px;margin:4px 0 14px;padding:12px 16px;background:linear-gradient(135deg,rgba(139,92,246,.18) 0%,rgba(16,185,129,.1) 100%),rgba(13,20,36,.72);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);border:1px solid rgba(139,92,246,.45);border-radius:14px;box-shadow:inset 0 1px 0 var(--lz-spec),0 14px 32px -18px rgba(139,92,246,.6)}
+.lz-root .lz-handoff-top,.lz-root .lz-handoff-actions,.lz-root .lz-handoff-chips{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.lz-root .lz-handoff-title{font-size:13px;letter-spacing:.3px;color:var(--lz-text)}
+.lz-root .lz-handoff-link{margin-left:auto;font-size:12px;color:#ddd6fe;text-decoration:underline}
+.lz-root .lz-handoff-chip{cursor:pointer}
+.lz-root .lz-handoff-chip[aria-pressed="true"]{outline:2px solid var(--lz-violet);outline-offset:1px}
+.lz-root .lz-handoff-chip[data-confirmed="true"]{box-shadow:0 0 12px -3px rgba(239,68,68,.8)}
+.lz-root .lz-handoff-btn{padding:4px 12px;border-radius:8px;border:1px solid var(--lz-line);background:rgba(7,11,20,.7);color:var(--lz-text);font-size:12px;font-weight:600;cursor:pointer}
+.lz-root .lz-handoff-btn:hover{border-color:rgba(139,92,246,.7)}
+.lz-root .lz-handoff-note{font-family:var(--lz-mono);font-size:11px;color:var(--lz-muted)}
 @keyframes lz-pulse{0%,100%{opacity:.35;transform:scale(1)}50%{opacity:.9;transform:scale(1.25)}}
 @media (max-width:900px){.lz-root .lz-security{grid-template-columns:1fr}.lz-root .lz-link{display:none}.lz-root .lz-stage{margin-bottom:8px}}
 @media (prefers-reduced-motion:reduce){.lz-root .lz-stage[data-status="running"] .lz-node-halo{animation:none}}
@@ -2094,6 +2104,109 @@ const SPECIMENS = [
     note: "V24 ReDoS CVE Exorcist (LAZ013, RegexDenialOfService, CWE-1333): the house regex /^([a-z0-9]+)+$/i nests one quantifier inside another, so a failing 30-character token needs billions of backtracking steps. The PreToolUse hook blocks the legacy code with exit 2. Lazarus rewrites it to the linear /^([a-z0-9]+)$/i, proves Object.is parity and shows the fixed regex answering in under 5 ms; the hook then exits 0."
   }
 ];
+const STUDIO_URL = "https://lazarus-yf0a.onrender.com";
+const HANDOFF_SOURCE = "lazarus-studio";
+const MAX_PARAM_CHARS = 256;
+const MAX_RULES = RULE_IDS.length;
+const SPECIMEN_RE = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
+const PARITY_RE = /^(\d{1,3})(?:\.(\d{1,2}))?%?$/;
+function param(params, key) {
+  const raw = params.get(key);
+  if (raw === null) return null;
+  const value = raw.trim();
+  return value.length > MAX_PARAM_CHARS ? "" : value;
+}
+function parseParity(raw) {
+  const m = PARITY_RE.exec(raw);
+  if (m === null) return null;
+  const value = Number(`${m[1]}${m[2] !== void 0 ? `.${m[2]}` : ""}`);
+  return value >= 0 && value <= 100 ? `${value}%` : null;
+}
+function parseRules(raw) {
+  const named = new Set(
+    raw.split(",", MAX_RULES * 2).map((t) => t.trim().toUpperCase()).filter((t) => RULE_IDS.includes(t))
+  );
+  return RULE_IDS.filter((r) => named.has(r));
+}
+function parseHandoff(search) {
+  const params = new URLSearchParams(search.length > 4096 ? "" : search);
+  const source = param(params, "source");
+  const specimenRaw = param(params, "specimen");
+  const fromStudio = source === HANDOFF_SOURCE;
+  const specimenSent = specimenRaw !== null && specimenRaw !== "";
+  if (!fromStudio && !specimenSent) return null;
+  const specimen = specimenRaw !== null && SPECIMEN_RE.test(specimenRaw) ? specimenRaw : null;
+  const parityRaw = param(params, "parity");
+  const rulesRaw = param(params, "rules");
+  return {
+    fromStudio,
+    specimen,
+    specimenRejected: specimenSent && specimen === null,
+    parity: parityRaw === null ? null : parseParity(parityRaw),
+    rules: rulesRaw === null ? [] : parseRules(rulesRaw)
+  };
+}
+function findSpecimen(id) {
+  if (id === null) return void 0;
+  const wanted = id.toLowerCase();
+  return SPECIMENS.find((s) => s.id.toLowerCase() === wanted);
+}
+function runHandoffGate(code, flagged) {
+  const verdict = evaluateGate({ tool_name: EXPORT_TOOL, tool_input: { path: EXPORT_PATH, content: code } }, { event: "PreToolUse" });
+  const text = verdict.reasons.join(" ");
+  return { side: side(verdict, void 0), confirmed: flagged.filter((r) => text.includes(r)) };
+}
+function HandoffBanner({ handoff, code, onDismiss }) {
+  const [gate, setGate] = useState(null);
+  const [active, setActive] = useState(null);
+  const chips = handoff.rules.map((rule) => {
+    const confirmed = gate?.confirmed.includes(rule) === true;
+    return createElement(
+      "button",
+      {
+        key: rule,
+        type: "button",
+        className: "lz-chip lz-handoff-chip",
+        "data-rule": rule,
+        "data-tone": confirmed ? "risk" : "warn",
+        "data-confirmed": String(confirmed),
+        "aria-pressed": active === rule,
+        title: `${rule} ${RULE_META[rule].name}`,
+        onClick: () => setActive(active === rule ? null : rule)
+      },
+      rule
+    );
+  });
+  const activeMeta = active === null ? null : RULE_META[active];
+  return createElement(
+    "section",
+    { id: "studioHandoffBanner", className: "lz-handoff", "data-testid": "studio-handoff", "aria-label": "Live handoff from Lazarus Studio" },
+    createElement(
+      "div",
+      { className: "lz-handoff-top" },
+      createElement("b", { className: "lz-handoff-title" }, "Live Handoff from Lazarus Studio"),
+      handoff.specimen !== null && createElement("span", { className: "lz-pill", "data-tone": "violet", "data-testid": "handoff-specimen" }, handoff.specimen),
+      handoff.specimenRejected && createElement("span", { className: "lz-pill", "data-tone": "crimson", "data-testid": "handoff-specimen-rejected" }, "specimen name rejected"),
+      handoff.parity !== null && createElement("span", { className: "lz-pill", "data-tone": "emerald", "data-testid": "handoff-parity" }, `${handoff.parity} parity`),
+      createElement("span", { className: "lz-handoff-chips", "data-testid": "handoff-rules" }, chips),
+      createElement("a", { className: "lz-handoff-link", href: STUDIO_URL, rel: "noopener noreferrer", "data-testid": "handoff-return" }, "← Return to Lazarus Studio")
+    ),
+    createElement(
+      "div",
+      { className: "lz-handoff-actions" },
+      createElement("button", { type: "button", className: "lz-handoff-btn", "data-testid": "handoff-run-gate", onClick: () => setGate(runHandoffGate(code, handoff.rules)) }, "Run PreToolUse Gate for This Specimen"),
+      createElement("button", { type: "button", className: "lz-handoff-btn", "data-testid": "handoff-dismiss", onClick: onDismiss }, "Dismiss"),
+      activeMeta !== null && active !== null && createElement("span", { className: "lz-handoff-note", "data-testid": "handoff-rule-note" }, `${active} ${activeMeta.name} (${activeMeta.severity} severity, ${activeMeta.pillar})`)
+    ),
+    gate !== null && createElement(
+      "div",
+      { className: "lz-hook-row", "data-testid": "handoff-gate-result", "data-exit": String(gate.side.exit) },
+      createElement("span", { className: "lz-exit", "data-exit": String(gate.side.exit) }, `EXIT ${gate.side.exit} · ${gate.side.exit === 2 ? "BLOCKED" : "ALLOWED"}`),
+      createElement("span", { className: "font-mono text-muted", "data-testid": "handoff-gate-line" }, gate.side.line),
+      handoff.rules.length > 0 && createElement("span", { className: "text-muted", "data-testid": "handoff-gate-confirmed" }, `${gate.confirmed.length} of ${handoff.rules.length} flagged rules confirmed by the gate`)
+    )
+  );
+}
 const APP = "lazarus-crew";
 const CONFIG_PATH = `/api/apps/${APP}/config`;
 const CRON_NAME = "nightly-legacy-audit";
@@ -2160,10 +2273,13 @@ function LazarusCrewPage() {
   const [configNote, setConfigNote] = useState("");
   const [notifications, setNotifications] = useState(0);
   const [sessionEvents, setSessionEvents] = useState(0);
-  const [name, setName] = useState(SPECIMENS[0]?.name ?? "");
-  const [code, setCode] = useState(SPECIMENS[0]?.code ?? "");
+  const [handoff] = useState(() => typeof window === "undefined" ? null : parseHandoff(window.location.search));
+  const [handoffShown, setHandoffShown] = useState(true);
+  const firstSpecimen = findSpecimen(handoff?.specimen ?? null) ?? SPECIMENS[0];
+  const [name, setName] = useState(firstSpecimen?.name ?? "");
+  const [code, setCode] = useState(firstSpecimen?.code ?? "");
   const [step, setStep] = useState(null);
-  const [schema, setSchema] = useState(SPECIMENS[0]?.schema);
+  const [schema, setSchema] = useState(firstSpecimen?.schema);
   const [report, setReport] = useState(null);
   const [verifyError, setVerifyError] = useState("");
   const [naive, setNaive] = useState(IDLE);
@@ -2488,6 +2604,7 @@ ${code}
   return /* @__PURE__ */ jsxs(Fragment$1, { children: [
     /* @__PURE__ */ jsx(PageHeader, { title: "Lazarus Resurrection Crew", subtitle: `Legacy ES5 / CommonJS → ES2022 + strict TypeScript with exact Object.is parity · ${info.name} v${info.version}` }),
     /* @__PURE__ */ jsx("div", { className: "px-6 pb-8 overflow-y-auto flex-1 min-h-0", children: /* @__PURE__ */ jsxs(ThemeRoot, { children: [
+      handoff !== null && handoffShown && /* @__PURE__ */ jsx(HandoffBanner, { handoff, code, onDismiss: () => setHandoffShown(false) }),
       /* @__PURE__ */ jsx(MissionHeader, { specimens: SPECIMENS.length }),
       /* @__PURE__ */ jsxs("div", { className: "grid gap-3.5 grid-cols-[repeat(auto-fit,minmax(180px,1fr))] mb-6", children: [
         /* @__PURE__ */ jsx(StatCard, { label: "Crew status", value: statusValue, accent: status.state === "ok" }),

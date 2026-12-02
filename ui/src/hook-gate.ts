@@ -40,7 +40,7 @@ export function verificationFlags(report: VerifyReport, cert: Extra<CertificateV
   };
 }
 
-function side(verdict: GateVerdict, flags: Record<string, unknown> | undefined): HookSide {
+export function side(verdict: GateVerdict, flags: Record<string, unknown> | undefined): HookSide {
   if (!verdict.allow) return { exit: 2, line: `exit 2 \u00b7 BLOCKED: ${verdict.reasons.join("; ")}`, reasons: verdict.reasons, verdict };
   const purity = flags?.["purity"] === "n/a" ? "Parity + Ed25519 Verified, Purity n/a" : "Parity + Purity + Ed25519 Verified";
   return { exit: 0, line: `exit 0 \u00b7 ALLOWED (${purity})`, reasons: [], verdict };

@@ -69,6 +69,8 @@ import {
   type MemoryFlag,
   type MemoryResult,
 } from "./memory.js";
+import { HandoffBanner } from "./handoff-banner.js";
+import { findSpecimen, parseHandoff } from "./handoff.js";
 import { SPECIMENS } from "./specimens.js";
 
 const APP = "lazarus-crew";
@@ -167,10 +169,14 @@ export default function LazarusCrewPage() {
   const [notifications, setNotifications] = useState(0);
   const [sessionEvents, setSessionEvents] = useState(0);
 
-  const [name, setName] = useState<string>(SPECIMENS[0]?.name ?? "");
-  const [code, setCode] = useState<string>(SPECIMENS[0]?.code ?? "");
+  // Inbound Live Studio Bridge: parsed once from the page URL; a known specimen id is preloaded into the launcher.
+  const [handoff] = useState(() => (typeof window === "undefined" ? null : parseHandoff(window.location.search)));
+  const [handoffShown, setHandoffShown] = useState(true);
+  const firstSpecimen = findSpecimen(handoff?.specimen ?? null) ?? SPECIMENS[0];
+  const [name, setName] = useState<string>(firstSpecimen?.name ?? "");
+  const [code, setCode] = useState<string>(firstSpecimen?.code ?? "");
   const [step, setStep] = useState<VerifyStep | null>(null);
-  const [schema, setSchema] = useState<FlatSchema | undefined>(SPECIMENS[0]?.schema);
+  const [schema, setSchema] = useState<FlatSchema | undefined>(firstSpecimen?.schema);
   const [report, setReport] = useState<VerifyReport | null>(null);
   const [verifyError, setVerifyError] = useState<string>("");
   const [naive, setNaive] = useState<Extra<NaiveComparison>>(IDLE);
@@ -515,6 +521,7 @@ export default function LazarusCrewPage() {
       <PageHeader title="Lazarus Resurrection Crew" subtitle={`Legacy ES5 / CommonJS → ES2022 + strict TypeScript with exact Object.is parity · ${info.name} v${info.version}`} />
       <div className="px-6 pb-8 overflow-y-auto flex-1 min-h-0">
         <ThemeRoot>
+        {handoff !== null && handoffShown && <HandoffBanner handoff={handoff} code={code} onDismiss={() => setHandoffShown(false)} />}
         <MissionHeader specimens={SPECIMENS.length} />
         <div className="grid gap-3.5 grid-cols-[repeat(auto-fit,minmax(180px,1fr))] mb-6">
           <StatCard label="Crew status" value={statusValue} accent={status.state === "ok"} />

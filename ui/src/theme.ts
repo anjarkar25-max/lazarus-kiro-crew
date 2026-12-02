@@ -75,6 +75,16 @@ export const THEME_CSS = `
 .lz-root .lz-exit[data-exit="0"]{color:#022c22;background:rgba(16,185,129,.95);border-color:#6ee7b7;box-shadow:0 0 14px -4px rgba(16,185,129,.8)}
 .lz-root .lz-hook-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
 .lz-root .lz-hook-row b{min-width:132px}
+.lz-root .lz-handoff{display:grid;gap:10px;margin:4px 0 14px;padding:12px 16px;background:linear-gradient(135deg,rgba(139,92,246,.18) 0%,rgba(16,185,129,.1) 100%),rgba(13,20,36,.72);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);border:1px solid rgba(139,92,246,.45);border-radius:14px;box-shadow:inset 0 1px 0 var(--lz-spec),0 14px 32px -18px rgba(139,92,246,.6)}
+.lz-root .lz-handoff-top,.lz-root .lz-handoff-actions,.lz-root .lz-handoff-chips{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.lz-root .lz-handoff-title{font-size:13px;letter-spacing:.3px;color:var(--lz-text)}
+.lz-root .lz-handoff-link{margin-left:auto;font-size:12px;color:#ddd6fe;text-decoration:underline}
+.lz-root .lz-handoff-chip{cursor:pointer}
+.lz-root .lz-handoff-chip[aria-pressed="true"]{outline:2px solid var(--lz-violet);outline-offset:1px}
+.lz-root .lz-handoff-chip[data-confirmed="true"]{box-shadow:0 0 12px -3px rgba(239,68,68,.8)}
+.lz-root .lz-handoff-btn{padding:4px 12px;border-radius:8px;border:1px solid var(--lz-line);background:rgba(7,11,20,.7);color:var(--lz-text);font-size:12px;font-weight:600;cursor:pointer}
+.lz-root .lz-handoff-btn:hover{border-color:rgba(139,92,246,.7)}
+.lz-root .lz-handoff-note{font-family:var(--lz-mono);font-size:11px;color:var(--lz-muted)}
 @keyframes lz-pulse{0%,100%{opacity:.35;transform:scale(1)}50%{opacity:.9;transform:scale(1.25)}}
 @media (max-width:900px){.lz-root .lz-security{grid-template-columns:1fr}.lz-root .lz-link{display:none}.lz-root .lz-stage{margin-bottom:8px}}
 @media (prefers-reduced-motion:reduce){.lz-root .lz-stage[data-status="running"] .lz-node-halo{animation:none}}

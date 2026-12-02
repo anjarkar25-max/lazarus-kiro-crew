@@ -11,10 +11,10 @@ ES2022 and strict TypeScript, and proves the rewrite is behaviour-preserving:
 
 Live Lazarus Studio: https://lazarus-yf0a.onrender.com
 
-**304 passing tests** (`npm test`: the 237 earlier tests, 39 for the V29 visuals and 28 for the Render deployment), which makes **2,264 combined** with the 1,960 tests of `lazarus` V28. `npm run typecheck`: 0 errors.
+**337 passing tests** (`npm test`: the 304 earlier tests plus 33 for the V30 Live Studio Bridge). Together with the **1,975** tests of `lazarus` (Lazarus Studio) that is **2,312 combined**, backed by **804** live headless-browser E2E checks and **40** Kiro Specs in the Studio. `npm run typecheck`: 0 errors.
 
 ## 30-Second Judge Verification Guide
-1. **Tests and types (about 10 s).** `npm install && (cd ui && npm install)`, then `npm test` (304 passed, 0 failed) and `npm run typecheck` (0 errors).
+1. **Tests and types (about 10 s).** `npm install && (cd ui && npm install)`, then `npm test` (337 passed, 0 failed) and `npm run typecheck` (0 errors).
 2. **Fail-closed hook, offline (about 5 s).** The hook needs no Studio and no network. In PowerShell:
    ```powershell
    '{"tool_name":"Write","tool_input":{"path":"a.js","content":"var b = new Buffer(8);"}}' | node hooks/pretooluse-lazarus-gate.mjs   # BLOCKED: LAZ011 ..., exit 2
@@ -172,6 +172,25 @@ Live verification works when the Studio allows the dashboard's origin. That can 
 - Crew Memory is capped at 20 notes of 200 characters and lives in the page only; reloading restores the default state.
 `npm run preview` is unchanged (dev only, port 4173).
 
+## Live Studio Bridge (V30)
+[Lazarus Studio](https://lazarus-yf0a.onrender.com) links its *Open Specimen in Live Kiro Crew* button to this app
+(<https://lazarus-kiro-crew.onrender.com>) with the specimen's proof in the query string:
+
+```
+https://lazarus-kiro-crew.onrender.com/?source=lazarus-studio&specimen=legacyFrankensteinEngine&parity=100&rules=LAZ009,LAZ011,LAZ013
+```
+
+Mission Control reads `specimen`, `parity`, `rules` and `source` on load. With `source=lazarus-studio` or a `specimen`, the
+**Live Handoff from Lazarus Studio** banner (`#studioHandoffBanner`) appears above the header: specimen badge, parity pill,
+clickable rule chips, **Return to Lazarus Studio**, **Dismiss** and **Run PreToolUse Gate for This Specimen**. A known specimen id
+is preloaded into the launcher. The gate button runs the same fail-closed evaluator as `hooks/pretooluse-lazarus-gate.mjs` on the
+legacy code (an unverified export exits 2) and highlights the flagged rules the gate confirms. With no query string nothing is
+rendered and the page looks as before.
+
+Query values are untrusted. `specimen` must match `[A-Za-z][A-Za-z0-9_-]{0,63}`, `parity` must be a number from 0 to 100 (optional `%`),
+`rules` keeps only `LAZ001` to `LAZ013`, `source` only `lazarus-studio`, and values over 256 characters are ignored. Everything is
+rendered as React text nodes (no `innerHTML`); the return link is a constant. It is client-side only: no new dependency, no worker,
+and `/health` and `render.yaml` are unchanged.
 ## Install
 Requires Kiro Crew 0.13.0 or later. The app installs disabled, so enable it afterwards.
 ```bash
