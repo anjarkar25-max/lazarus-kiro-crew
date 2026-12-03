@@ -2,7 +2,102 @@ import { jsxs, jsx, Fragment as Fragment$1 } from "react/jsx-runtime";
 import { useAppApi, useAppInfo, useNotify, useChatLauncher, useAppEvents } from "@kirocrew/app-sdk";
 import { PageHeader, StatCard, Card, CardTitle, Btn, Input, Badge, EmptyState } from "@kirocrew/app-sdk/ui";
 import { Zap, Send, ShieldCheck, Activity, ChevronDown, ChevronRight, CalendarClock, Download } from "lucide-react";
-import { useMemo, Fragment, useState, createElement, useRef, useEffect, useCallback } from "react";
+import { useMemo, Fragment, useState, createElement, useSyncExternalStore, useRef, useEffect, useCallback } from "react";
+const RETRY_DELAYS_MS = [3e3, 6e3, 1e4];
+const ATTEMPT_TIMEOUT_MS = 45e3;
+const SLOW_ATTEMPT_MS = 5e3;
+const RETRYABLE_STATUSES = [502, 503, 504];
+const WAKE_MESSAGE = "Waking up Kiro Crew Mission Control...";
+class FetchTimeoutError extends Error {
+  constructor(timeoutMs, attempts) {
+    super(`no answer within ${Math.round(timeoutMs / 1e3)} s${attempts > 1 ? ` on each of ${attempts} attempts` : ""}`);
+    this.timeoutMs = timeoutMs;
+    this.attempts = attempts;
+    this.name = "TimeoutError";
+  }
+  timeoutMs;
+  attempts;
+}
+const wakingRequests = /* @__PURE__ */ new Set();
+const listeners = /* @__PURE__ */ new Set();
+const isWaking = () => wakingRequests.size > 0;
+function subscribeWaking(listener) {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+function setWaking(request, on) {
+  const before = isWaking();
+  if (on) wakingRequests.add(request);
+  else wakingRequests.delete(request);
+  if (before !== isWaking()) for (const listener of [...listeners]) listener();
+}
+const abortError = () => new DOMException("The operation was aborted.", "AbortError");
+function defaultSleep(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(abortError());
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(abortError());
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+function resilientBudgetMs(options = {}) {
+  const delays = options.retryDelaysMs ?? RETRY_DELAYS_MS;
+  return (delays.length + 1) * (options.timeoutMs ?? ATTEMPT_TIMEOUT_MS) + delays.reduce((sum, d) => sum + d, 0);
+}
+async function resilientFetch(input, init = {}, options = {}) {
+  const delays = options.retryDelaysMs ?? RETRY_DELAYS_MS;
+  const timeoutMs = options.timeoutMs ?? ATTEMPT_TIMEOUT_MS;
+  const slowAfterMs = options.slowAfterMs ?? SLOW_ATTEMPT_MS;
+  const doFetch = options.fetch ?? ((url, opts) => fetch(url, opts));
+  const sleep = options.sleep ?? defaultSleep;
+  const caller = init.signal ?? void 0;
+  const me = {};
+  try {
+    for (let attempt = 0; ; attempt++) {
+      if (caller?.aborted) throw abortError();
+      const controller = new AbortController();
+      let timedOut = false;
+      const onCallerAbort = () => controller.abort();
+      caller?.addEventListener("abort", onCallerAbort, { once: true });
+      const cutoff = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, timeoutMs);
+      const slow = setTimeout(() => setWaking(me, true), slowAfterMs);
+      let response;
+      let failure;
+      try {
+        response = await doFetch(input, { ...init, signal: controller.signal });
+      } catch (err) {
+        if (caller?.aborted) throw err;
+        failure = timedOut ? new FetchTimeoutError(timeoutMs, attempt + 1) : err;
+      } finally {
+        clearTimeout(cutoff);
+        clearTimeout(slow);
+      }
+      const retryable = response === void 0 || RETRYABLE_STATUSES.includes(response.status);
+      if (!retryable || attempt >= delays.length) {
+        if (response !== void 0) return response;
+        caller?.removeEventListener("abort", onCallerAbort);
+        throw failure;
+      }
+      caller?.removeEventListener("abort", onCallerAbort);
+      void response?.body?.cancel().catch(() => void 0);
+      setWaking(me, true);
+      await sleep(delays[attempt] ?? 0, caller);
+    }
+  } finally {
+    setWaking(me, false);
+  }
+}
 class StudioError extends Error {
   constructor(kind, message, status) {
     super(message);
@@ -33,6 +128,13 @@ function normalizeStudioUrl(raw) {
   return url.origin;
 }
 const defaultFetch = (input, init) => fetch(input, init);
+function transportOf(opts) {
+  const base = opts.fetch ?? defaultFetch;
+  const wanted = opts.resilient ?? opts.fetch === void 0;
+  if (wanted === false) return { fetch: base, extraMs: 0 };
+  const options = typeof wanted === "object" ? wanted : {};
+  return { fetch: (input, init) => resilientFetch(input, init, { ...options, fetch: base }), extraMs: resilientBudgetMs(options) };
+}
 async function withDeadline(ms, what, parent, work) {
   const controller = new AbortController();
   let timedOut = false;
@@ -49,6 +151,7 @@ async function withDeadline(ms, what, parent, work) {
     return await work(controller.signal);
   } catch (err) {
     if (err instanceof StudioError) throw err;
+    if (err instanceof FetchTimeoutError) throw new StudioError("timeout", `${what}: ${err.message}.`);
     if (timedOut) throw new StudioError("timeout", `${what}: no answer within ${Math.round(ms / 1e3)} s.`);
     if (controller.signal.aborted) throw new StudioError("aborted", `${what} was cancelled.`);
     const detail = err instanceof Error ? err.message : String(err);
@@ -81,8 +184,8 @@ async function readJson(response, what) {
 }
 const isRecord$3 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 async function postJson(base, path, body, ms, what, opts) {
-  const fetchImpl = opts.fetch ?? defaultFetch;
-  return withDeadline(ms, what, opts.signal, async (signal) => {
+  const { fetch: fetchImpl, extraMs } = transportOf(opts);
+  return withDeadline(ms + extraMs, what, opts.signal, async (signal) => {
     const response = await fetchImpl(base + path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal });
     return readJson(response, what);
   });
@@ -110,6 +213,22 @@ async function checkStudio(rawUrl, opts = {}) {
     return { state: "reachable-no-cors", ms: Date.now() - started };
   } catch (err) {
     return { state: "offline", error: err instanceof Error ? err.message : String(err) };
+  }
+}
+async function warmUpStudio(rawUrl, opts = {}) {
+  let base;
+  try {
+    base = normalizeStudioUrl(rawUrl);
+  } catch {
+    return false;
+  }
+  const { fetch: fetchImpl } = transportOf({ ...opts, resilient: opts.resilient ?? true });
+  try {
+    const response = await fetchImpl(`${base}/health`, opts.signal === void 0 ? {} : { signal: opts.signal });
+    void response.body?.cancel().catch(() => void 0);
+    return response.ok;
+  } catch {
+    return false;
   }
 }
 const count = (v) => typeof v === "number" && Number.isInteger(v) && v >= 0;
@@ -207,8 +326,8 @@ async function verifySpecimen(rawUrl, specimen, opts = {}) {
   if (schema === void 0 || Object.keys(schema).length === 0) throw new StudioError("invalid-input", "Scan: Lazarus found no function or input to fuzz in this snippet.");
   const name = specimen.name.trim() !== "" ? specimen.name.trim() : typeof scan["functionName"] === "string" ? scan["functionName"] : "specimen";
   opts.onStep?.("resurrect");
-  const fetchImpl = opts.fetch ?? defaultFetch;
-  const result = await withDeadline(TIMEOUTS.resurrect, "Resurrection", opts.signal, async (signal) => {
+  const { fetch: fetchImpl, extraMs } = transportOf(opts);
+  const result = await withDeadline(TIMEOUTS.resurrect + extraMs, "Resurrection", opts.signal, async (signal) => {
     const response = await fetchImpl(`${base}/api/resurrect`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1639,9 +1758,11 @@ const THEME_CSS = `
 .lz-root .lz-handoff-btn{padding:4px 12px;border-radius:8px;border:1px solid var(--lz-line);background:rgba(7,11,20,.7);color:var(--lz-text);font-size:12px;font-weight:600;cursor:pointer}
 .lz-root .lz-handoff-btn:hover{border-color:rgba(139,92,246,.7)}
 .lz-root .lz-handoff-note{font-family:var(--lz-mono);font-size:11px;color:var(--lz-muted)}
+.lz-root .lz-wake{display:flex;align-items:center;gap:10px;margin:4px 0 14px;padding:10px 16px;background:rgba(13,20,36,.72);border:1px solid rgba(139,92,246,.35);border-radius:12px;font-size:13px;color:var(--lz-text)}
+.lz-root .lz-wake-dot{flex:none;width:8px;height:8px;border-radius:50%;background:var(--lz-emerald);animation:lz-pulse 2.4s ease-in-out infinite}
 @keyframes lz-pulse{0%,100%{opacity:.35;transform:scale(1)}50%{opacity:.9;transform:scale(1.25)}}
 @media (max-width:900px){.lz-root .lz-security{grid-template-columns:1fr}.lz-root .lz-link{display:none}.lz-root .lz-stage{margin-bottom:8px}}
-@media (prefers-reduced-motion:reduce){.lz-root .lz-stage[data-status="running"] .lz-node-halo{animation:none}}
+@media (prefers-reduced-motion:reduce){.lz-root .lz-stage[data-status="running"] .lz-node-halo,.lz-root .lz-wake-dot{animation:none}}
 `;
 function el(tag, attrs = {}, ...children) {
   return { tag, attrs, children };
@@ -2207,6 +2328,16 @@ function HandoffBanner({ handoff, code, onDismiss }) {
     )
   );
 }
+function WakeBanner() {
+  const waking = useSyncExternalStore(subscribeWaking, isWaking, isWaking);
+  if (!waking) return null;
+  return createElement(
+    "div",
+    { className: "lz-wake", role: "status", "aria-live": "polite", "data-wake": "true" },
+    createElement("span", { className: "lz-wake-dot", "aria-hidden": "true" }),
+    createElement("span", null, WAKE_MESSAGE)
+  );
+}
 const APP = "lazarus-crew";
 const CONFIG_PATH = `/api/apps/${APP}/config`;
 const CRON_NAME = "nightly-legacy-audit";
@@ -2323,11 +2454,18 @@ function LazarusCrewPage() {
   const apiRef = useRef(api);
   apiRef.current = api;
   const healthSeq = useRef(0);
+  const warmRef = useRef(null);
   const refreshHealth = useCallback((url) => {
     const mine = ++healthSeq.current;
     setHealth(null);
-    void checkStudio(url).then((h) => {
-      if (mine === healthSeq.current) setHealth(h);
+    warmRef.current?.abort();
+    const warm = new AbortController();
+    warmRef.current = warm;
+    void warmUpStudio(url, { signal: warm.signal }).then(() => {
+      if (mine !== healthSeq.current) return;
+      void checkStudio(url).then((h) => {
+        if (mine === healthSeq.current) setHealth(h);
+      });
     });
   }, []);
   useEffect(() => {
@@ -2354,6 +2492,7 @@ function LazarusCrewPage() {
     return () => {
       live = false;
       healthSeq.current++;
+      warmRef.current?.abort();
       abortRef.current?.abort();
       extrasRef.current?.abort();
       sarifRef.current?.abort();
@@ -2604,6 +2743,7 @@ ${code}
   return /* @__PURE__ */ jsxs(Fragment$1, { children: [
     /* @__PURE__ */ jsx(PageHeader, { title: "Lazarus Resurrection Crew", subtitle: `Legacy ES5 / CommonJS → ES2022 + strict TypeScript with exact Object.is parity · ${info.name} v${info.version}` }),
     /* @__PURE__ */ jsx("div", { className: "px-6 pb-8 overflow-y-auto flex-1 min-h-0", children: /* @__PURE__ */ jsxs(ThemeRoot, { children: [
+      /* @__PURE__ */ jsx(WakeBanner, {}),
       handoff !== null && handoffShown && /* @__PURE__ */ jsx(HandoffBanner, { handoff, code, onDismiss: () => setHandoffShown(false) }),
       /* @__PURE__ */ jsx(MissionHeader, { specimens: SPECIMENS.length }),
       /* @__PURE__ */ jsxs("div", { className: "grid gap-3.5 grid-cols-[repeat(auto-fit,minmax(180px,1fr))] mb-6", children: [

@@ -85,7 +85,9 @@ export const THEME_CSS = `
 .lz-root .lz-handoff-btn{padding:4px 12px;border-radius:8px;border:1px solid var(--lz-line);background:rgba(7,11,20,.7);color:var(--lz-text);font-size:12px;font-weight:600;cursor:pointer}
 .lz-root .lz-handoff-btn:hover{border-color:rgba(139,92,246,.7)}
 .lz-root .lz-handoff-note{font-family:var(--lz-mono);font-size:11px;color:var(--lz-muted)}
+.lz-root .lz-wake{display:flex;align-items:center;gap:10px;margin:4px 0 14px;padding:10px 16px;background:rgba(13,20,36,.72);border:1px solid rgba(139,92,246,.35);border-radius:12px;font-size:13px;color:var(--lz-text)}
+.lz-root .lz-wake-dot{flex:none;width:8px;height:8px;border-radius:50%;background:var(--lz-emerald);animation:lz-pulse 2.4s ease-in-out infinite}
 @keyframes lz-pulse{0%,100%{opacity:.35;transform:scale(1)}50%{opacity:.9;transform:scale(1.25)}}
 @media (max-width:900px){.lz-root .lz-security{grid-template-columns:1fr}.lz-root .lz-link{display:none}.lz-root .lz-stage{margin-bottom:8px}}
-@media (prefers-reduced-motion:reduce){.lz-root .lz-stage[data-status="running"] .lz-node-halo{animation:none}}
+@media (prefers-reduced-motion:reduce){.lz-root .lz-stage[data-status="running"] .lz-node-halo,.lz-root .lz-wake-dot{animation:none}}
 `;

@@ -33,6 +33,7 @@ import {
   verifyCertificate,
   verifyLedger,
   verifySpecimen,
+  warmUpStudio,
   type CertificateVerdict,
   type CrewPolicy,
   type Extra,
@@ -70,6 +71,7 @@ import {
   type MemoryResult,
 } from "./memory.js";
 import { HandoffBanner } from "./handoff-banner.js";
+import { WakeBanner } from "./wake-banner.js";
 import { findSpecimen, parseHandoff } from "./handoff.js";
 import { SPECIMENS } from "./specimens.js";
 
@@ -224,12 +226,22 @@ export default function LazarusCrewPage() {
   const apiRef = useRef(api);
   apiRef.current = api;
   const healthSeq = useRef(0);
-
+  const warmRef = useRef<AbortController | null>(null);
+  /**
+   * A silent warm-up (GET /health with retries) runs first, so a sleeping Render Studio can start; the wake banner shows
+   * while it waits. The visible health check runs once the warm-up settles, and reports whatever the Studio then answers.
+   */
   const refreshHealth = useCallback((url: string) => {
     const mine = ++healthSeq.current;
     setHealth(null);
-    void checkStudio(url).then((h) => {
-      if (mine === healthSeq.current) setHealth(h);
+    warmRef.current?.abort();
+    const warm = new AbortController();
+    warmRef.current = warm;
+    void warmUpStudio(url, { signal: warm.signal }).then(() => {
+      if (mine !== healthSeq.current) return;
+      void checkStudio(url).then((h) => {
+        if (mine === healthSeq.current) setHealth(h);
+      });
     });
   }, []);
 
@@ -257,6 +269,7 @@ export default function LazarusCrewPage() {
     return () => {
       live = false;
       healthSeq.current++;
+      warmRef.current?.abort();
       abortRef.current?.abort();
       extrasRef.current?.abort();
       sarifRef.current?.abort();
@@ -521,6 +534,7 @@ export default function LazarusCrewPage() {
       <PageHeader title="Lazarus Resurrection Crew" subtitle={`Legacy ES5 / CommonJS → ES2022 + strict TypeScript with exact Object.is parity · ${info.name} v${info.version}`} />
       <div className="px-6 pb-8 overflow-y-auto flex-1 min-h-0">
         <ThemeRoot>
+        <WakeBanner />
         {handoff !== null && handoffShown && <HandoffBanner handoff={handoff} code={code} onDismiss={() => setHandoffShown(false)} />}
         <MissionHeader specimens={SPECIMENS.length} />
         <div className="grid gap-3.5 grid-cols-[repeat(auto-fit,minmax(180px,1fr))] mb-6">

@@ -103,7 +103,7 @@ describe("production server: GET /health", () => {
     const res = await request(app.url, "/health");
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toMatch(/^application\/json/);
-    expect(await res.json()).toEqual({ status: "ok", app: "lazarus-kiro-crew", specimens: 10, rules: "LAZ001-LAZ013", hookGate: "fail-closed" });
+    expect(await res.json()).toEqual({ status: "ok", service: "lazarus-kiro-crew", app: "lazarus-kiro-crew", specimens: 10, rules: "LAZ001-LAZ013", hookGate: "fail-closed" });
     expect(mod.HEALTH_BODY["specimens"]).toBe(SPECIMENS.length);
   });
   it("answers HEAD and still answers when the UI is not built", async () => {

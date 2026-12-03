@@ -11,10 +11,10 @@ ES2022 and strict TypeScript, and proves the rewrite is behaviour-preserving:
 
 Live Lazarus Studio: https://lazarus-yf0a.onrender.com
 
-**337 passing tests** (`npm test`: the 304 earlier tests plus 33 for the V30 Live Studio Bridge). Together with the **1,975** tests of `lazarus` (Lazarus Studio) that is **2,312 combined**, backed by **804** live headless-browser E2E checks and **40** Kiro Specs in the Studio. `npm run typecheck`: 0 errors.
+**385 passing tests** (`npm test`: the 337 earlier tests plus 48 for `/health` and cold-start retries). Together with the **1,975** tests of `lazarus` (Lazarus Studio) that is **2,360 combined**, backed by **804** live headless-browser E2E checks and **40** Kiro Specs in the Studio. `npm run typecheck`: 0 errors.
 
 ## 30-Second Judge Verification Guide
-1. **Tests and types (about 10 s).** `npm install && (cd ui && npm install)`, then `npm test` (337 passed, 0 failed) and `npm run typecheck` (0 errors).
+1. **Tests and types (about 10 s).** `npm install && (cd ui && npm install)`, then `npm test` (385 passed, 0 failed) and `npm run typecheck` (0 errors).
 2. **Fail-closed hook, offline (about 5 s).** The hook needs no Studio and no network. In PowerShell:
    ```powershell
    '{"tool_name":"Write","tool_input":{"path":"a.js","content":"var b = new Buffer(8);"}}' | node hooks/pretooluse-lazarus-gate.mjs   # BLOCKED: LAZ011 ..., exit 2
@@ -162,7 +162,8 @@ Live verification works when the Studio allows the dashboard's origin. That can 
 `npm install && npm run build:render` (builds `ui/dist/index.mjs` and the hosted page in `ui/web-dist/`), then `npm start`.
 `npm run build:render && npm start` does the same locally (<http://localhost:3001>).
 `scripts/server.mjs` uses only Node built-ins and binds `HOST` (default `0.0.0.0`) and `PORT` (default `3001`).
-- `GET /health` returns `{"status":"ok","app":"lazarus-kiro-crew","specimens":10,"rules":"LAZ001-LAZ013","hookGate":"fail-closed"}`.
+- `GET /health` returns `{"status":"ok","service":"lazarus-kiro-crew","app":"lazarus-kiro-crew","specimens":10,"rules":"LAZ001-LAZ013","hookGate":"fail-closed"}` from a body serialized once at startup, so it answers fast even when the instance is busy.
+- Cold starts: the dashboard warms the Studio with a silent `GET /health` on mount, and every Studio call goes through `resilientFetch()` (`ui/src/resilient-fetch.ts`): 45 s per attempt, 3 retries after 3 s, 6 s and 10 s, on network errors, timeouts and HTTP 502/503/504. While it waits, the page shows "Waking up Kiro Crew Mission Control...".
 - `GET /` and `/index.html` send `Cache-Control: no-cache, no-store, must-revalidate`; hashed assets are immutable.
 - `POST /api/hook-test` with `{ "event": {...}, "memory": { "blockDynamicEval": true } }` runs the PreToolUse gate. The body is at
   most 32 KB (`413`), must be a JSON object (`400`), and the evaluation runs in a worker stopped after 5 s (`408`, fail closed).

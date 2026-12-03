@@ -2,7 +2,9 @@
 // tests both import it. Every request has its own timeout and honours the caller's AbortSignal. Failures are typed and
 // carry their cause; nothing is ever filled in when the Studio did not answer.
 
-export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
+import { FetchTimeoutError, resilientBudgetMs, resilientFetch, type FetchLike, type ResilientFetchOptions } from "./resilient-fetch.js";
+
+export type { FetchLike };
 
 export type StudioErrorKind = "invalid-url" | "invalid-input" | "timeout" | "aborted" | "http" | "network" | "protocol";
 
@@ -42,9 +44,23 @@ export function normalizeStudioUrl(raw: unknown): string {
 interface CallOptions {
   readonly fetch?: FetchLike;
   readonly signal?: AbortSignal;
+  /**
+   * Retry through resilientFetch (3 retries, 3 s / 6 s / 10 s backoff, 45 s per attempt). On by default for the real `fetch`.
+   * With an injected `fetch` it is off, so a test that simulates a failure sees it at once, unless it passes `true` or options here.
+   */
+  readonly resilient?: boolean | ResilientFetchOptions;
 }
 
 const defaultFetch: FetchLike = (input, init) => fetch(input, init);
+
+/** The fetch a call uses, and the extra time its deadline gets to cover retries and backoff waits. */
+function transportOf(opts: CallOptions): { readonly fetch: FetchLike; readonly extraMs: number } {
+  const base = opts.fetch ?? defaultFetch;
+  const wanted = opts.resilient ?? opts.fetch === undefined;
+  if (wanted === false) return { fetch: base, extraMs: 0 };
+  const options: ResilientFetchOptions = typeof wanted === "object" ? wanted : {};
+  return { fetch: (input, init) => resilientFetch(input, init, { ...options, fetch: base }), extraMs: resilientBudgetMs(options) };
+}
 
 /** Runs `work` with a signal that aborts after `ms` or when `parent` aborts; maps the abort to timeout / aborted. */
 async function withDeadline<T>(ms: number, what: string, parent: AbortSignal | undefined, work: (signal: AbortSignal) => Promise<T>): Promise<T> {
@@ -63,6 +79,7 @@ async function withDeadline<T>(ms: number, what: string, parent: AbortSignal | u
     return await work(controller.signal);
   } catch (err: unknown) {
     if (err instanceof StudioError) throw err;
+    if (err instanceof FetchTimeoutError) throw new StudioError("timeout", `${what}: ${err.message}.`);
     if (timedOut) throw new StudioError("timeout", `${what}: no answer within ${Math.round(ms / 1000)} s.`);
     if (controller.signal.aborted) throw new StudioError("aborted", `${what} was cancelled.`);
     const detail = err instanceof Error ? err.message : String(err);
@@ -98,8 +115,8 @@ async function readJson(response: Response, what: string): Promise<unknown> {
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
 async function postJson(base: string, path: string, body: unknown, ms: number, what: string, opts: CallOptions): Promise<unknown> {
-  const fetchImpl = opts.fetch ?? defaultFetch;
-  return withDeadline(ms, what, opts.signal, async (signal) => {
+  const { fetch: fetchImpl, extraMs } = transportOf(opts);
+  return withDeadline(ms + extraMs, what, opts.signal, async (signal) => {
     const response = await fetchImpl(base + path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal });
     return readJson(response, what);
   });
@@ -139,6 +156,28 @@ export async function checkStudio(rawUrl: unknown, opts: CallOptions & { readonl
     return { state: "reachable-no-cors", ms: Date.now() - started };
   } catch (err: unknown) {
     return { state: "offline", error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+/**
+ * Silent cold-start warm-up: `GET /health` through resilientFetch, so a sleeping Render service gets time to start before the
+ * dashboard's visible health check runs. It never throws and sets no state of its own (the wake banner is driven by resilientFetch).
+ * Resolves true when the Studio answered with a 2xx, false for anything else, including an invalid URL or an abort.
+ */
+export async function warmUpStudio(rawUrl: unknown, opts: CallOptions = {}): Promise<boolean> {
+  let base: string;
+  try {
+    base = normalizeStudioUrl(rawUrl);
+  } catch {
+    return false;
+  }
+  const { fetch: fetchImpl } = transportOf({ ...opts, resilient: opts.resilient ?? true });
+  try {
+    const response = await fetchImpl(`${base}/health`, opts.signal === undefined ? {} : { signal: opts.signal });
+    void response.body?.cancel().catch(() => undefined);
+    return response.ok;
+  } catch {
+    return false;
   }
 }
 
@@ -330,8 +369,8 @@ export async function verifySpecimen(rawUrl: unknown, specimen: Specimen, opts: 
   const name = specimen.name.trim() !== "" ? specimen.name.trim() : typeof scan["functionName"] === "string" ? scan["functionName"] : "specimen";
 
   opts.onStep?.("resurrect");
-  const fetchImpl = opts.fetch ?? defaultFetch;
-  const result = await withDeadline(TIMEOUTS.resurrect, "Resurrection", opts.signal, async (signal) => {
+  const { fetch: fetchImpl, extraMs } = transportOf(opts);
+  const result = await withDeadline(TIMEOUTS.resurrect + extraMs, "Resurrection", opts.signal, async (signal) => {
     const response = await fetchImpl(`${base}/api/resurrect`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },

@@ -22,7 +22,9 @@ export const MAX_HOOK_BODY_BYTES = 32 * 1024;
 export const MAX_PROXY_BODY_BYTES = 256 * 1024;
 export const HOOK_TIMEOUT_MS = 5000;
 export const MAX_CONCURRENT_HOOK_TESTS = 4;
-export const HEALTH_BODY = Object.freeze({ status: "ok", app: "lazarus-kiro-crew", specimens: 10, rules: "LAZ001-LAZ013", hookGate: "fail-closed" });
+export const HEALTH_BODY = Object.freeze({ status: "ok", service: "lazarus-kiro-crew", app: "lazarus-kiro-crew", specimens: 10, rules: "LAZ001-LAZ013", hookGate: "fail-closed" });
+// Serialized once: /health does no per-request work beyond writing these bytes, so it stays fast while a cold instance is busy.
+const HEALTH_JSON = Buffer.from(JSON.stringify(HEALTH_BODY));
 export const NO_CACHE = "no-cache, no-store, must-revalidate";
 
 const repoRoot = nodePath.resolve(nodePath.dirname(fileURLToPath(import.meta.url)), "..");
@@ -208,9 +210,8 @@ export function createProductionServer({ staticDir = DEFAULT_STATIC_DIR, target 
       const isRead = req.method === "GET" || req.method === "HEAD";
       if (pathname === "/health") {
         if (!isRead) return fail(res, 405, "use GET", { allow: "GET, HEAD" });
-        const body = JSON.stringify(HEALTH_BODY);
-        res.writeHead(200, { ...BASE_HEADERS, "Content-Type": "application/json; charset=utf-8", "Content-Length": Buffer.byteLength(body), "Cache-Control": "no-store" });
-        return res.end(req.method === "HEAD" ? undefined : body);
+        res.writeHead(200, { ...BASE_HEADERS, "Content-Type": "application/json; charset=utf-8", "Content-Length": HEALTH_JSON.length, "Cache-Control": "no-store" });
+        return res.end(req.method === "HEAD" ? undefined : HEALTH_JSON);
       }
       if (pathname === "/api/hook-test") return void handleHookTest(req, res, runner).catch(() => fail(res, 500, "internal error"));
       if (PROXIED_API_PATHS.includes(pathname)) {
