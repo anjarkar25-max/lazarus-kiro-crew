@@ -106,3 +106,29 @@ pre { background: #060a12; }
 .break-all { word-break: break-all; }
 .min-w-0 { min-width: 0; }
 .w-24 { width: 6rem; }
+
+/* ---- Mobile (<= 768px); desktop layout unchanged ---- */
+@media (max-width: 768px) {
+  html, body { overflow-x: hidden; }
+  .kc-frame { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto minmax(0, 1fr); height: auto; min-height: 100vh; }
+  .kc-top { flex-wrap: wrap; gap: 6px 12px; padding: 8px 14px; }
+  .kc-top .kc-preview-tag { margin-left: 0; }
+  .kc-side { border-right: 0; border-bottom: 1px solid var(--border); }
+  .kc-main, .kc-header, .kc-card, .kc-stat { min-width: 0; }
+  .kc-header { padding: 14px 16px 8px; }
+  .kc-badge { max-width: 100%; white-space: normal; word-break: break-word; }
+  .flex-wrap, .flex.items-center { flex-wrap: wrap; }
+  .grid, .grid > * { min-width: 0; }
+  .grid,
+  .grid-cols-\[repeat\(auto-fit\,minmax\(180px\,1fr\)\)\],
+  .grid-cols-\[repeat\(auto-fit\,minmax\(220px\,1fr\)\)\],
+  .grid-cols-\[repeat\(auto-fit\,minmax\(320px\,1fr\)\)\] { grid-template-columns: minmax(0, 1fr); }
+  .flex > * { min-width: 0; }
+  .px-6 { padding-left: 1rem; padding-right: 1rem; }
+  .ml-auto { margin-left: 0; }
+  pre, code { max-width: 100%; overflow-x: auto; }
+  pre { display: block; }
+  .kc-btn, button, select, .kc-input { min-height: 40px; }
+  .kc-toasts { left: 14px; right: 14px; }
+  .kc-toast { max-width: 100%; }
+}
